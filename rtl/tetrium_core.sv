@@ -146,6 +146,7 @@ module tetrium_core #(
   logic [31:0] d_btb_lin;
   // agu -> mem/exec
   logic [9:0] ac_row, ac_row1;
+  logic [1:0] ac_w2;
   logic [44:0] a_sel;
   logic m_valid, m_last, m_bnd, m_w, m_pt, m_inj, m_cxnz, m_ataken, m_aex, m_pg, m_os32, m_lock;
   logic [UW_BITS-1:0] m_uw;
@@ -177,6 +178,10 @@ module tetrium_core #(
   logic [31:0] m_data, x_data;
   logic [3:0] x_hb;
   logic m_ldwait, x_act, x_hit, x_cached, x_fill, x_fill_done, du_req;
+  logic x_fbg, x_fsame, dc_whold, x_tb, x_cd;
+  logic [3:0] x_fcov;
+  logic [31:0] x_fdat;
+  logic [6:2] dfill_cw;
   logic [31:0] x_lin;
   logic [31:2] x_lin4;
   logic [1:0]  x_sz;
@@ -205,7 +210,8 @@ module tetrium_core #(
   logic        ss_snap, ss_rest;
   logic w_nowr;
   logic w_v, w_two, w_hlo, w_hhi, e_st_hlo, e_st_hhi;
-  logic [1:0] w_wlo, w_whi, e_st_wlo, e_st_whi, w_sz;
+  logic [2:0] w_wlo, w_whi, e_st_wlo, e_st_whi;   // D-cache ways
+  logic [1:0] w_sz;
   logic [31:0] e_st_lin;
   logic [31:2] e_st_lin4;
   logic [31:0] w_lin;
@@ -242,7 +248,8 @@ module tetrium_core #(
   // biu
   logic if_req, if_we, if_done, df_we, df_done, du_done;
   logic [31:4] if_line;
-  logic [1:0] f_row, f_hm;
+  logic [3:0] f_row;
+  logic [1:0] f_hm;
   logic [63:0] f_data;
   logic [31:0] rdata32;
   logic smc_hit, snp_hit, smc_hold;
@@ -458,7 +465,7 @@ module tetrium_core #(
       .esw_en, .esw_r, .esw_k, .esw_base, .esw_lim, .esw_acc, .esw_db, .esw_nul, .edf_en, .edf_v, .ss_snap, .ss_rest,
       .m_dmask_in(m_valid ? m_dmask : 16'd0), .e_dmask_in(e_dmask),
       .e_dm_e, .e_byp_m, .e_byp_ok, .e_byp_32, .e_byp_d, .m_ldm, .m_ld32, .m_ldt0, .a2_valid,
-      .ac_row, .ac_row1,
+      .ac_row, .ac_row1, .ac_w2,
       .m_valid, .m_uw, .m_last, .m_bnd, .m_w, .m_sz, .m_msz, .m_op, .m_pg, .m_modrm, .m_imm, .m_disp, .m_ip_start,
       .m_ip_next, .m_sreg, .m_rep, .m_os32, .m_as32, .m_lock, .m_pt, .m_ptgt, .m_bid, .m_inj, .m_abr, .m_lin, .m_lin4, .m_tset0, .m_tset1, .m_off,
       .m_slin, .m_slin4, .m_l20, .m_spw, .m_spv, .m_siw, .m_siv, .m_diw, .m_div, .m_cxw, .m_cxv,
@@ -471,15 +478,15 @@ module tetrium_core #(
 
   tetrium_mem #(.CACHEABLE(CACHEABLE), .WCOMB(WCOMB), .MT_N(MT_N), .MT_BASE(MT_BASE), .MT_MASK(MT_MASK), .MT_TYPE(MT_TYPE)) u_mem (
       .clk, .rst,
-      .ac_row, .ac_row1, .m_valid, .m_uw, .m_sz(m_msz), .m_lin, .m_lin4, .m_tset0, .m_tset1,
+      .ac_row, .ac_row1, .ac_w2, .hold_w, .m_valid, .m_uw, .m_sz(m_msz), .m_lin, .m_lin4, .m_tset0, .m_tset1,
       .m_ppn(m_pppn), .m_pok, .m_pcd(m_ppcd), .m_rp, .pg(e_pgq), .e_st_xp, .m_noacc,
       .hold_e, .flush_e(flush_r), .hold_m, .m_adv,
       .e_st_v, .e_st_a0, .e_st_a1, .e_st_be0, .e_st_be1,
       .w_v, .w_a0, .w_a1, .w_be0, .w_be1, .w_d0, .w_d1, .w_hlo, .w_hhi, .w_wlo, .w_whi,
       .l_st_v, .l_a0, .l_a1, .l_be0, .l_be1, .l_d0, .l_d1,
       .e_st_lin, .e_st_lin4, .e_st_hlo, .e_st_hhi, .e_st_wlo, .e_st_whi,
-      .x_act, .x_lin, .x_lin4, .x_sz, .x_pcd, .x_data, .x_hit, .x_hb, .x_cached, .x_fill, .x_fill_done,
-      .fill_req(dfill_req), .fill_line(dfill_line), .fill_we(df_we), .fill_row(f_row), .fill_hm(f_hm),
+      .x_act, .x_lin, .x_lin4, .x_sz, .x_pcd, .x_data, .x_hit, .x_hb, .x_cached, .x_fill, .x_fill_done, .x_fbg, .x_fsame, .x_tb, .x_cd, .x_fcov, .x_fdat,
+      .fill_req(dfill_req), .fill_line(dfill_line), .fill_cw(dfill_cw), .w_fhold(dc_whold), .fill_we(df_we), .fill_row(f_row), .fill_hm(f_hm),
       .fill_data(f_data), .fill_done(df_done),
       .inv_all, .inv_busy(dc_ibusy), .snp_v(dsn_v), .snp_line(dsn_l),
       .m_data, .m_ldwait, .m_fwd);
@@ -496,7 +503,7 @@ module tetrium_core #(
       .mm_flush, .mm_invlpg, .mm_inva, .mm_lpkill, .e_cr3, .tr_we, .tr_sel7, .tr_d, .tr6, .tr7,
       .e_preq, .e_pa, .e_pwr, .e_puser, .e_pcpl3, .e_pdone, .w_ok, .w_err, .w_e, .e_lpp_ld, .e_lps_ld, .x_pcd,
       .ff_go, .ff_err, .ff_lin, .fw_lin, .f_past, .m_lock, .lk_hold, .e_gdtl, .e_idtl, .e_ldtl, .m_noacc,
-      .x_act, .x_lin, .x_lin4, .x_sz, .x_data, .x_hit, .x_hb, .x_cached, .x_fill, .x_fill_done,
+      .x_act, .x_lin, .x_lin4, .x_sz, .x_data, .x_hit, .x_hb, .x_cached, .x_fill, .x_fill_done, .x_fbg, .x_fsame, .x_tb, .x_cd, .x_fcov, .x_fdat,
       .du_req, .du_done, .du_data(rdata32), .l_st_v,
       .hold_e, .hold_w, .io_ok, .e_cinv, .e_cwb, .c_busy(dc_ibusy || ic_ibusy), .smc_hit, .snp_hit, .a20_chg, .e_busy_valid(e_valid), .e_dmask, .ce_push, .ce_pop, .ce_rip, .e_dm_e, .e_byp_m, .e_byp_ok, .e_byp_32, .e_byp_d, .e_st_v, .e_st_a0, .e_st_a1, .e_st_be0, .e_st_be1,
       .e_gpr, .e_seg, .e_df, .e_t0, .e_byp_t0, .e_idtb, .e_gdtb, .e_ldtb, .e_trb, .e_trl, .e_tss32, .e_ldtw, .a_ssbase, .a_sacc, .e_flags, .e_ip, .e_pm, .e_cpl, .e_csd, .e_iochk, .e_pgq, .e_cr0, .e_sysdbg(dbg_sys),
@@ -513,7 +520,7 @@ module tetrium_core #(
 
   tetrium_wb #(.CACHEABLE(CACHEABLE), .WCOMB(WCOMB), .MT_N(MT_N), .MT_BASE(MT_BASE), .MT_MASK(MT_MASK), .MT_TYPE(MT_TYPE)) u_wb (
       .clk, .rst,
-      .w_v, .w_lin, .w_lin4, .w_sz, .w_data, .w_two, .w_nowr, .hold_w, .ext_hold(smc_hold),
+      .w_v, .w_lin, .w_lin4, .w_sz, .w_data, .w_two, .w_nowr, .hold_w, .ext_hold(smc_hold || dc_whold),
       .w_skip0(nw && w_hlo), .w_skip1(nw && w_hhi),
       .w_a0, .w_a1, .w_be0, .w_be1, .w_d0, .w_d1,
       .l_st_v, .l_a0, .l_a1, .l_be0, .l_be1, .l_d0, .l_d1,
@@ -523,7 +530,7 @@ module tetrium_core #(
       .clk, .rst,
       .sb_v, .sb_adr, .sb_be, .sb_dat, .sb_pop, .wr_busy,
       .if_req, .if_ok(!w_v), .if_line, .if_we, .if_done,
-      .df_req(dfill_req), .df_line(dfill_line), .df_we, .df_done, .f_row, .f_hm, .f_data,
+      .df_req(dfill_req), .df_line(dfill_line), .df_cw(dfill_cw), .df_we, .df_done, .f_row, .f_hm, .f_data,
       .du_req, .du_lin(x_lin), .du_lin4(x_lin4), .du_sz(x_sz), .du_done,
       .pw_req, .pw_we, .pw_lock, .pw_adr, .pw_wdat, .pw_done, .lk_hold, .wb_lock,
       .io_req, .io_we, .io_inta, .io_port, .io_sz, .io_wdata, .io_done, .rdata32,

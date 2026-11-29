@@ -100,6 +100,7 @@ module tetrium_agu (
     // combinational address for the D-cache BRAM
     output logic [9:0]  ac_row,        // D-cache rows (odd-word bank: lin, even-word bank: lin + 4)
     output logic [9:0]  ac_row1,
+    output logic [1:0]  ac_w2,         // word address bit 2 of lin + 4 / lin (with the rows: page offset bits 11:2)
     // A -> M pipeline register
     output logic        m_valid,
     output logic [UW_BITS-1:0] m_uw,
@@ -797,6 +798,7 @@ module tetrium_agu (
   wire [12:0] rsum4 = bp.off[12:0] + sbase[12:0] + 13'd4;
   assign ac_row  = rsum0[12:3];
   assign ac_row1 = rsum4[12:3];
+  assign ac_w2   = {rsum4[2], rsum0[2]};
   wire [31:0] ssb   = b_sdsc ? (b_dti ? e_ldtb : e_gdtb) : b_spush ? sb[2] : sb[0];
   wire [31:0] slnr  = ssb + bp.soff;
   wire [31:0] sl4r  = ssb + bp.soff + 32'd4;

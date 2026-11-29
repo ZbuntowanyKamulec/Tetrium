@@ -65,7 +65,7 @@ module tetrium_fetch #(
     output logic        fill_req,
     output logic [31:4] fill_line,
     input  logic        fill_we,       // row write: fill_hm words of row fill_row
-    input  logic [1:0]  fill_row,
+    input  logic [3:0]  fill_row,
     input  logic [1:0]  fill_hm,
     input  logic [63:0] fill_data,
     input  logic        fill_done,

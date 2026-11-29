@@ -128,6 +128,12 @@ module tetrium_exec #(
     input  logic        x_cached,
     output logic        x_fill,
     input  logic        x_fill_done,
+    input  logic        x_fbg,          // a D-cache fill is running (early restart)
+    input  logic        x_fsame,        // ... and the store in E may touch its line
+    output logic        x_tb,           // the late port's tags are in use (D-cache prefetch waits)
+    output logic        x_cd,           // CR0.CD
+    input  logic [3:0]  x_fcov,         // ... writing these bytes of the x access now
+    input  logic [31:0] x_fdat,
     output logic        du_req,
     input  logic        du_done,
     input  logic [31:0] du_data,
@@ -207,12 +213,12 @@ module tetrium_exec #(
     output logic [31:2] e_st_lin4,
     input  logic        e_st_hlo,
     input  logic        e_st_hhi,
-    input  logic [1:0]  e_st_wlo,       // D-cache way of the store's bytes
-    input  logic [1:0]  e_st_whi,
+    input  logic [2:0]  e_st_wlo,       // D-cache way of the store's bytes
+    input  logic [2:0]  e_st_whi,
     output logic        w_hlo,
     output logic        w_hhi,
-    output logic [1:0]  w_wlo,
-    output logic [1:0]  w_whi,
+    output logic [2:0]  w_wlo,
+    output logic [2:0]  w_whi,
     // to W stage
     output logic        w_v,
     output logic [31:0] w_lin,
@@ -862,7 +868,9 @@ module tetrium_exec #(
   wire [1:0]  tstep  = tneed[0] ? 2'd0 : tneed[1] ? 2'd1 : tneed[2] ? 2'd2 : 2'd3;
   wire        tbusy  = l_pend || (s_pend && s_go);
   // completion waits for the walks, and a store needing translation for its evaluation
-  wire        tblock = l_pend || (s_pend && !(s_ev && !s_will));
+  // (DC_ER: a store to the line being filled waits until the fill has ended: the fill would
+  // overwrite it, and the line's tag is written at the end)
+  wire        tblock = l_pend || (s_pend && !(s_ev && !s_will)) || (`DC_ER && wr_en && x_fbg && x_fsame);
   assign e_preq  = act && tbusy && !tstop;
   assign e_pa    = (tstep == 2'd0) ? ld_lin[31:12] : (tstep == 2'd1) ? ld_lin4[31:12] :
                    (tstep == 2'd2) ? st_lin[31:12] : st_lin4[31:12];
@@ -928,6 +936,19 @@ module tetrium_exec #(
     if (lst == L_IDLE) xr_part <= 1'b0;
     else if (lst == L_DEC) xr_part <= cr0[30] && cr0[29];
   ls_t lst;
+  // early restart (DC_ER): the load's bytes still missing; taken as the fill writes them
+  logic [3:0]  er_need;
+  wire  [3:0]  er_left = er_need & ~x_fcov;
+  wire         er_done = `DC_ER && (lst == L_FILL) && (er_left == 4'h0);
+  // a fill ran since the tag check (L_CHK): re-read before filling (it may have brought
+  // this line; a second fill would put it in two ways)
+  logic        fw_rr;
+  always_ff @(posedge clk) begin
+    if (lst == L_DEC) er_need <= ((msz == 2'd0) ? 4'b0001 : (msz == 2'd1) ? 4'b0011 : 4'b1111) & ~xr_hb;
+    else if (lst == L_FILL) er_need <= er_left;
+    if (lst == L_CHK) fw_rr <= x_fbg;
+    else if (lst == L_DEC || lst == L_FW) fw_rr <= fw_rr || x_fbg;
+  end
   logic [15:0] fsel;
   wire         fsel_any = fsel[3] | fsel[7] | fsel[11] | fsel[15];
   // A1 bypass of a plain load in E: its GPR / T0 (byp_q, byp_t0q: selects only) and whether
@@ -948,7 +969,7 @@ module tetrium_exec #(
     if (rst) byp_ok <= 1'b0;
     else if (!hold_e) byp_ok <= m_fin;
     else if (flush_r) byp_ok <= 1'b0;
-    else if (fsel_any ? !ldwait : ((lst == L_DEC && xr_hit) || (lst == L_UNC && du_done))) byp_ok <= 1'b1;
+    else if (fsel_any ? !ldwait : ((lst == L_DEC && xr_hit) || (lst == L_UNC && du_done) || er_done)) byp_ok <= 1'b1;
     else if (fsel_any) byp_ok <= 1'b0;
   end
   assign e_byp_t0 = byp_t0q;
@@ -972,6 +993,10 @@ module tetrium_exec #(
       for (int k = 0; k < 4; k++)
         if (!(xr_part && xr_hb[k])) mdat[k*8 +: 8] <= du_data[k*8 +: 8];
       ldwait <= 1'b0;
+    end else if (`DC_ER && lst == L_FILL) begin
+      for (int k = 0; k < 4; k++)
+        if (er_need[k] && x_fcov[k]) mdat[k*8 +: 8] <= x_fdat[k*8 +: 8];
+      if (er_done) ldwait <= 1'b0;
     end
     if (rst) begin ldwait <= 1'b0; fsel <= 16'h0; end
   end
@@ -984,11 +1009,14 @@ module tetrium_exec #(
       // PCD and KEN# only stop fills; the cache can hold data newer than memory)
       L_WAIT: if (!w_v && !l_st_v) lst <= ((x_cached || cr0[29]) && !lk_q) ? L_RD : L_UW;
       L_UW:   if (io_ok) lst <= L_UNC;
-      L_FW:   if (io_ok) lst <= L_FILL;
+      // (DC_ER: a fill still running finishes first, then the load is re-read)
+      L_FW:   if (`DC_ER && (x_fbg || fw_rr)) begin if (!x_fbg) lst <= L_RD; end
+              else if (io_ok) lst <= L_FILL;
       L_RD:   lst <= L_CHK;
       L_CHK:  lst <= L_DEC;
       L_DEC:  lst <= xr_hit ? L_IDLE : cr0[30] ? L_UW : L_FW;     // CR0.CD: a miss does not fill
-      L_FILL: if (x_fill_done) lst <= L_RD;
+      L_FILL: if (er_done) lst <= L_IDLE;
+              else if (x_fill_done) lst <= L_RD;
       L_UNC:  if (du_done) lst <= L_IDLE;
       default: lst <= L_IDLE;
     endcase
@@ -998,7 +1026,9 @@ module tetrium_exec #(
   assign x_lin4 = {ld_ppn1, ld_lin4[11:2]};
   assign x_pcd  = ld_pcd;
   assign x_sz   = msz;
-  assign x_fill = (lst == L_FW) && io_ok;
+  assign x_fill = (lst == L_FW) && io_ok && !(`DC_ER && (x_fbg || fw_rr));
+  assign x_tb   = (lst == L_CHK) || (lst == L_FW);
+  assign x_cd   = cr0[30];
   assign du_req = (lst == L_UNC);
   logic pdm_v;
   assign e_dmask = (v ? dmask : 16'd0) | (pend ? {8'd0, p_dmask[7:0]} : 16'd0) |

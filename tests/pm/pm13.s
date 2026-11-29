@@ -7,7 +7,7 @@
 # NW (lineA keeps 11111111 on the bus) is checked with LOCKDUMP (86Box has no cache, so the
 # model's memory holds the new value: nothing reads lineA after the final INVD; the log,
 # also written as cache hits under NW, is copied onto itself with write-through on).
-# lockenv: LOCKMEMIGN=10220:8
+# lockenv: LOCKMEMIGN=10280:8
 .intel_syntax noprefix
 .macro logr r
     mov  edi, [logp]
@@ -67,9 +67,13 @@ start:
     mov  eax, [logp]
     hlt
 
-.align 32
-lineA:  .long 0x11111111, 0x11111112, 0, 0, 0, 0, 0, 0
-lineB:  .long 0x22222222, 0, 0, 0, 0, 0, 0, 0
-lineC:  .long 0x33333333, 0x33333335, 0, 0, 0, 0, 0, 0
+# each line in a 128-byte block of its own (any LINE_B up to 128)
+.align 128
+lineA:  .long 0x11111111, 0x11111112
+.align 128
+lineB:  .long 0x22222222
+.align 128
+lineC:  .long 0x33333333, 0x33333335
+.align 128
 logp:   .long 0
 log:    .fill 16, 4, 0

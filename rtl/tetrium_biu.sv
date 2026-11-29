@@ -9,6 +9,8 @@
 //      64 bit: one full-row write per beat
 //     128 bit: two rows per beat; rows that cannot be written in the beat's cycle
 //              wait in a line buffer (the fill ends one cycle after the last ack)
+//  * DC_CWF: a D-cache fill starts at the beat holding the missing word (df_cw) and wraps
+//    around the line (beat addresses and row numbers follow); I-cache fills start at beat 0
 //  * store buffer writes are streamed: one request per cycle (two for a word with
 //    bytes in both halves on a 16-bit bus), up to 8 outstanding acks; an entry
 //    leaves the store buffer when it is loaded into the request register
@@ -37,10 +39,11 @@ module tetrium_biu #(
     // D-cache fill
     input  logic        df_req,
     input  logic [31:4] df_line,
+    input  logic [6:2]  df_cw,        // word of the line needed first (DC_CWF)
     output logic        df_we,
     output logic        df_done,      // with the last row write
     // fill row write (both caches)
-    output logic [1:0]  f_row,        // 8-byte row within the line
+    output logic [3:0]  f_row,        // 8-byte row within the line
     output logic [1:0]  f_hm,         // words written: [0] low (even), [1] high (odd)
     output logic [63:0] f_data,
     // D uncached read
@@ -87,6 +90,7 @@ module tetrium_biu #(
   localparam int PW  = (BB == 2) ? 16 : 32;      // piece of a single access per beat
   localparam int NR  = `LINE_B / 8;              // rows per line
   initial assert (BB == 2 || BB == 4 || BB == 8 || BB == 16) else $error("BUS_DW must be 16, 32, 64 or 128");
+  initial assert (NBL <= 16) else $error("at most 16 beats per line fill (64-byte lines: BUS_DW >= 32, 128-byte: >= 64)");
 
   typedef enum logic [2:0] {J_NONE, J_WS, J_IF, J_DF, J_DU, J_IO, J_PW} jt_t;
   jt_t         jt;
@@ -94,6 +98,8 @@ module tetrium_biu #(
   logic [4:0]  ni, na;      // issued, acked
   logic        fm;          // line fill: address = {line, beat}
   logic [31:4] fln;
+  logic [4:0]  fsb;         // fill: first beat (critical word first), beats wrap around the line
+  localparam logic [4:0] BM = 5'(NBL - 1);
   // single access: the (up to) two 32-bit words it touches; beats are its
   // pieces (words, or 16-bit halves on a 16-bit bus) from piece bo on
   logic [31:2] ba [2];
@@ -122,7 +128,7 @@ module tetrium_biu #(
   wire [1:0] pa = bo + na[1:0];
   always_comb begin
     logic [31:0] fa;
-    fa = {fln[31:LB], LB'(0)} | 32'(ni * BB);
+    fa = {fln[31:LB], LB'(0)} | 32'(((ni + fsb) & BM) * BB);
     wb_cyc  = busy;
     wb_stb  = ws ? rq_v : (busy && (ni < nb));
     wb_we   = ws ? 1'b1 : bwe;
@@ -212,34 +218,35 @@ module tetrium_biu #(
   logic        f_we, f_last;
   logic [15:0] acc16;       // 16-bit bus: first half of a word
   logic [63:0] lbuf [NR];   // 128-bit bus: rows not written yet
-  logic [1:0]  rb;          // 128-bit bus: beats arrived (rows arrived = 2 * rb)
-  logic [2:0]  wc;          // 128-bit bus: rows written
-  wire  [2:0]  ra = {rb, 1'b0};
+  logic [3:0]  rb;          // 128-bit bus: beats arrived (rows arrived = 2 * rb)
+  logic [4:0]  wc;          // 128-bit bus: rows written
+  wire  [4:0]  ra = {rb, 1'b0};
+  wire  [4:0]  bi = (na + fsb) & BM;   // line beat being acked
   logic        gi;          // 128-bit bus: the drained fill is for the I-cache
   always_comb begin
     f_we = 1'b0; f_last = 1'b0; f_row = '0; f_hm = 2'b11; f_data = '0;
     if (BB == 2) begin
       f_we   = fack && na[0];
-      f_row  = 2'(na[4:2]);
-      f_hm   = na[1] ? 2'b10 : 2'b01;
+      f_row  = 4'(bi[4:2]);
+      f_hm   = bi[1] ? 2'b10 : 2'b01;
       f_data = {2{di[15:0], acc16}};
       f_last = fm && lastack;
     end else if (BB == 4) begin
       f_we   = fack;
-      f_row  = 2'(na[2:1]);
-      f_hm   = na[0] ? 2'b10 : 2'b01;
+      f_row  = 4'(bi[3:1]);
+      f_hm   = bi[0] ? 2'b10 : 2'b01;
       f_data = {2{di[31:0]}};
       f_last = fm && lastack;
     end else if (BB == 8) begin
       f_we   = fack;
-      f_row  = 2'(na[1:0]);
+      f_row  = 4'(bi[3:0]);
       f_data = di[63:0];
       f_last = fm && lastack;
     end else begin
       f_we   = gact && ((wc < ra) || (fack && wc == ra));
-      f_row  = 2'(wc);
-      f_data = (wc < ra) ? lbuf[2'(wc)] : di[63:0];
-      f_last = f_we && (wc == 3'(NR - 1));
+      f_row  = 4'((wc + {fsb[3:0], 1'b0}) & 5'(NR - 1));
+      f_data = (wc < ra) ? lbuf[(LB-3)'(wc)] : di[63:0];
+      f_last = f_we && (wc == 5'(NR - 1));
     end
   end
   wire f_isi = (BB == 16) ? gi : (jt == J_IF);
@@ -251,14 +258,15 @@ module tetrium_biu #(
     if (BB == 2 && fack && !na[0]) acc16 <= di[15:0];
     if (BB == 16) begin
       if (fack) begin
-        lbuf[{rb[0], 1'b0}] <= di[63:0];
-        lbuf[{rb[0], 1'b1}] <= di[127:64];
+        // (by row number: rows can wait up to half a line when beats come back to back)
+        lbuf[(LB-3)'({rb, 1'b0})] <= di[63:0];
+        lbuf[(LB-3)'({rb, 1'b1})] <= di[127:64];
       end
       if (rst || f_last) begin
         gact <= 1'b0; rb <= '0; wc <= '0;
       end else begin
-        if (fack) rb <= rb + 2'd1;
-        if (f_we) wc <= wc + 3'd1;
+        if (fack) rb <= rb + 4'd1;
+        if (f_we) wc <= wc + 5'd1;
         if (fstart) begin
           gact <= 1'b1; gi <= (nj == J_IF);
         end
@@ -348,6 +356,8 @@ module tetrium_biu #(
           fln <= (nj == J_DF) ? df_line : if_line;
           nb  <= 5'(NBL);
           bwe <= 1'b0;
+          // (16-bit bus: beats are half words, the first one even)
+          fsb <= (`DC_CWF && nj == J_DF) ? 5'((7'({df_cw, 2'b00}) & 7'(`LINE_B - 1)) >> AB) : 5'd0;
         end else begin
           ba[0] <= l0[31:2];
           ba[1] <= l4;

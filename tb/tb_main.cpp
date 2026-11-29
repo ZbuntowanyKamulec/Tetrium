@@ -101,7 +101,7 @@ static bool ref_a20 = true;           // the model's A20 gate (port 92h bit 1)
 #define HAS_CPUID 1
 #endif
 #ifndef BUS_DW
-#define BUS_DW 32
+#define BUS_DW 64
 #endif
 static const int BB = BUS_DW / 8;                                   // bytes per beat
 static const int AB = BB == 2 ? 1 : BB == 4 ? 2 : BB == 8 ? 3 : 4;  // wb_adr = byte address >> AB

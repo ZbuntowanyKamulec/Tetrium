@@ -5,7 +5,7 @@
 `ifndef TETRIUM_CFG_SVH
 `define TETRIUM_CFG_SVH
 `ifndef LINE_B
-`define LINE_B 32          // cache line bytes (16 or 32), both caches
+`define LINE_B 128         // cache line bytes (16 to 128; 64 needs BUS_DW >= 32, 128 BUS_DW >= 64), both caches
 `endif
 `ifndef IC_KB
 `define IC_KB 16           // I-cache size
@@ -14,10 +14,29 @@
 `define IC_WAYS 4          // 1, 2 or 4
 `endif
 `ifndef DC_KB
-`define DC_KB 16           // D-cache size
+`define DC_KB 32           // D-cache size
 `endif
 `ifndef DC_WAYS
-`define DC_WAYS 4          // 1, 2 or 4
+`define DC_WAYS 8          // 1, 2, 4 or 8
+`endif
+// D-cache line fills: DC_CWF 1 = critical word first (the fill starts at the beat holding
+// the missing word and wraps around the line); DC_ER 1 = early restart (the waiting load
+// takes its bytes as the fill writes them and E goes on while the rest of the line comes in)
+`ifndef DC_CWF
+`define DC_CWF 1
+`endif
+`ifndef DC_ER
+`define DC_ER 1
+`endif
+// DC_STF 1 (with DC_ER): stores to other lines go on during a fill (each way its own write
+// select); 0: every store waits for the fill's end (one write select)
+`ifndef DC_STF
+`define DC_STF 1
+`endif
+// DC_PF 1 (needs DC_ER): after a demand fill of line N the D-cache fills line N+1 in the
+// background if it is in the same 4 KB page and not cached (prefetch on miss)
+`ifndef DC_PF
+`define DC_PF 0
 `endif
 // processor identification: the reset EDX value (type / family / model / stepping) and
 // whether CPUID exists (it returns the same signature; EFLAGS.ID is writable with it)
@@ -50,6 +69,6 @@
 `define L2TLB_WAYS 4
 `endif
 `ifndef BUS_DW
-`define BUS_DW 32          // default Wishbone data width (16, 32, 64, 128)
+`define BUS_DW 64          // default Wishbone data width (16, 32, 64, 128)
 `endif
 `endif
