@@ -21,6 +21,8 @@
 #             probe    486 behaviour probes, core against Bochs (tests/probe.sh; ref/bochs)
 #             configs  build variants (bus width, caches, TLBs, CPUID) with pm + random sets
 #   options   -j N     parallel jobs (default: CPU count)
+#             -s       SX build (make FPU=0, build/sim_sx: no x87 unit); the default DX build
+#                      also runs the x87 forms in clocks (clocks.py -f)
 #             -n N     random programs per mode (quick 16, full 256)
 #             -w BW    bus width of the main build: 16, 32, 64, 128 (default 64)
 #             -o DIR   output directory (default build/run)
@@ -30,11 +32,11 @@
 #   no-SUITE  leave a suite out (tests/run.sh full no-configs)
 set -u
 cd "$(dirname "$0")/.."
-JOBS=$(nproc); NPROG=""; BW=""; OUT=build/run; PRESET=quick; COV=""
+JOBS=$(nproc); NPROG=""; BW=""; OUT=build/run; PRESET=quick; COV=""; DX=1; FPUMK=""
 usage() { sed -n '4,30p' "$0" | sed 's/^# \{0,1\}//'; }
-while getopts "j:n:w:o:clh" o; do
+while getopts "j:n:w:o:sxclh" o; do
   case $o in
-    j) JOBS=$OPTARG ;; n) NPROG=$OPTARG ;; w) BW=$OPTARG ;; o) OUT=$OPTARG ;; c) COV=1 ;;
+    j) JOBS=$OPTARG ;; n) NPROG=$OPTARG ;; w) BW=$OPTARG ;; o) OUT=$OPTARG ;; c) COV=1 ;; x) DX=1 ;; s) DX=""; FPUMK="FPU=0" ;;
     l|h) usage; exit 0 ;; *) usage; exit 2 ;;
   esac
 done
@@ -61,6 +63,7 @@ export UCOV_DIR=$(realpath "$OUT")/ucov
 rm -rf "$UCOV_DIR"; mkdir -p "$UCOV_DIR"
 FAILED=0
 if [ -n "$BW" ]; then SIM=build/sim_w$BW/Vtetrium_core; MK="BW=$BW"; else SIM=build/sim/Vtetrium_core; MK=""; fi
+if [ -z "$DX" ]; then SIM=${SIM%/Vtetrium_core}_sx/Vtetrium_core; MK="$MK FPU=0"; fi
 if [ -n "$COV" ]; then
   SIM=${SIM/build\/sim/build\/simcov}; MK="$MK COV=1"
   export VCOV_DIR=$(realpath "$OUT")/vcov
@@ -120,6 +123,7 @@ run_pm() {
 }
 
 suite_sst() {
+  ls tests/bin/*.bin > /dev/null 2>&1 || { echo "FAIL|no converted tests in tests/bin (tests/fetch.sh, tests/conv386.sh)"; return; }
   make -s test $MK ARGS="" > "$OUT/sst.log" 2>&1
   local l; l=$(grep "files passed" "$OUT/sst.log")
   # known: 67 0F A4 / A5 / AC / AD (SHLD / SHRD with a 32-bit address: the 386EX's undefined flags)
@@ -158,11 +162,16 @@ suite_rand() {
 }
 suite_clocks() {
   python3 tests/clocks.py > "$OUT/clocks.log" 2>&1
+  if [ -n "$DX" ]; then
+    python3 tests/clocks.py -f > "$OUT/clocks_x87.log" 2>&1
+    local f; f=$(grep "clock parity" "$OUT/clocks_x87.log"); local fn; fn=$(grep -c VIOLATION "$OUT/clocks_x87.log")
+    [ -n "$f" ] && [ "$fn" = 0 ] || { echo "FAIL|x87: ${f:-no result}, $fn over"; return; }
+  fi
   local l; l=$(grep "clock parity" "$OUT/clocks.log")
   # known: XCHG with memory and LOCK read-modify-write take the locked bus cycles (README)
   local other; other=$(grep VIOLATION "$OUT/clocks.log" | grep -vE "^(xchg \[m\], r16|lock add \[m\], r16) ")
   local nb; nb=$(grep -c VIOLATION "$OUT/clocks.log")
-  if [ -n "$l" ] && [ -z "$other" ]; then echo "PASS|$(echo "$l" | grep -oE "[0-9]+ / [0-9]+") forms within i486 clocks, $nb known over (xchg [m], lock add [m])"
+  if [ -n "$l" ] && [ -z "$other" ]; then echo "PASS|$(echo "$l" | grep -oE "[0-9]+ / [0-9]+") forms within i486 clocks, $nb known over (xchg [m], lock add [m])${DX:+; x87 $(echo "$f" | grep -oE "[0-9]+ / [0-9]+")}"
   else echo "FAIL|${l:-no result} $(echo $other | cut -c1-120)"; fi
 }
 suite_probe() {
@@ -176,6 +185,7 @@ CONFIGS=(
   "w16|BUS_DW=16 LINE_B=32" "w32|BUS_DW=32 LINE_B=64" "w128|BUS_DW=128" "nocpuid|HAS_CPUID=0|pm32 pm33"
   "csm|IC_KB=4 IC_WAYS=1 DC_KB=8 DC_WAYS=2 LINE_B=16" "cmix|IC_KB=8 IC_WAYS=2 DC_KB=4 DC_WAYS=1"
   "tfa|UT_SB=0 UT_WAYS=4 FUT_SB=1 L2TLB_AB=0" "tmid|UT_SB=2 UT_WAYS=2 FUT_SB=2 L2TLB_AB=8 L2TLB_WAYS=2"
+  "t16x1|UT_WAYS=1" "t16x2|UT_SEC0=0"
   "w16csm|BUS_DW=16 LINE_B=16 DC_WAYS=1 DC_KB=4"
   "l32|BUS_DW=32 LINE_B=32 DC_KB=16 DC_WAYS=4 DC_CWF=0 DC_ER=0" "nostf|DC_STF=0"
 )
@@ -183,15 +193,16 @@ suite_configs() {
   local fail="" n=0 nok=0 cn=16; [ $PRESET = full ] && cn=64
   : > "$OUT/configs.log"
   for c in "${CONFIGS[@]}"; do
-    local name=${c%%|*} rest=${c#*|} vd=""
+    local name=${c%%|*} rest=${c#*|} vd="" vn
     local defs=${rest%%|*} skip=""; [[ "$rest" == *"|"* ]] && skip=${rest#*|}
     for x in $defs; do vd="$vd -D$x -CFLAGS -D$x"; done
     n=$((n + 1))
-    rm -f build/var_cfg_$name/Vtetrium_core
-    if ! make -s simvar V=cfg_$name VDEF="$vd" > "$OUT/configs_$name.build.log" 2>&1; then
+    vn=cfg${DX:-s}_$name
+    rm -f build/var_$vn/Vtetrium_core
+    if ! make -s simvar $FPUMK V=$vn VDEF="$vd" > "$OUT/configs_$name.build.log" 2>&1; then
       echo "$name: build FAILED" >> "$OUT/configs.log"; fail="$fail $name(build)"; continue
     fi
-    local b=build/var_cfg_$name/Vtetrium_core d=$OUT/configs/$name
+    local b=build/var_$vn/Vtetrium_core d=$OUT/configs/$name
     local p; p=($(run_pm "$b" "$d" "$skip"))
     local r; r=($(run_rand "$b" "$d" $cn rl rlpgd rlpgv86irq rlpmr3irqnmi rlpgring2d32nmi))
     echo "$name ($defs${skip:+; without $skip}): pm ${p[0]} / ${p[1]}, random ${r[0]} / ${r[1]} ${r[*]:2}" >> "$OUT/configs.log"

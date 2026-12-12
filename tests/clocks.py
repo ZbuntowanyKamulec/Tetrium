@@ -15,10 +15,14 @@ Strings: cycles per element from two repeat counts, the same way.  Read-modify-w
 forms alternate between two addresses (a body of two instructions, divided by 2): on one
 address each would wait for the previous one's store (forwarded one cycle late).
 
+x87 forms (-f: only those, on the default DX build): i486 clocks from the same table
+(the minimum of a range); a form that changes the stack is measured with its inverse (FLD m +
+FSTP ST, FLD ST + FSTP m): the row's clocks are the sum of both.
+
 Output: one line per violating form, then a single summary line.
-usage: tests/clocks.py [-v] [-l LAT] [filter]
+usage: tests/clocks.py [-v] [-f] [-l LAT] [filter]
 """
-import concurrent.futures, os, re, subprocess, sys, tempfile
+import concurrent.futures, os, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIM = os.environ.get('SIM', os.path.join(ROOT, 'build', 'sim', 'Vtetrium_core'))
@@ -194,6 +198,80 @@ CASES = [
  ('I', 'out imm8, al',             16, '', 'out 0x80, al'),
 ]
 
+# x87 (-f).  Operands: 8100 m32 1.5, 8108 m64 2.5, 8110 m80 -3.0, 8120 m16 7, 8124 m32 12345,
+# 8128 control word 037F, 8130 BCD 9012345678; stores to 8140 and up.  The stack holds 1, 1.
+FPSET = """fninit
+    mov dword ptr [0x8100], 0x3FC00000
+    mov dword ptr [0x8108], 0
+    mov dword ptr [0x810C], 0x40040000
+    mov dword ptr [0x8110], 0
+    mov dword ptr [0x8114], 0xC0000000
+    mov dword ptr [0x8118], 0x0000C000
+    mov word ptr [0x8120], 7
+    mov dword ptr [0x8124], 12345
+    mov word ptr [0x8128], 0x037F
+    mov dword ptr [0x8130], 0x45236178
+    mov dword ptr [0x8134], 0x00000090
+    mov word ptr [0x8138], 0
+    fld1
+    fld1"""
+FPCASES = [
+ ('P', 'fld m32 + fstp st',         6, '', 'fld dword ptr [0x8100]\n fstp st(0)'),
+ ('P', 'fld m64 + fstp st',         6, '', 'fld qword ptr [0x8108]\n fstp st(0)'),
+ ('P', 'fld m80 + fstp st',         9, '', 'fld tbyte ptr [0x8110]\n fstp st(0)'),
+ ('P', 'fld st(1) + fstp st',       7, '', 'fld st(1)\n fstp st(0)'),
+ ('P', 'fst m32',                   7, '', 'fst dword ptr [0x8140]'),
+ ('P', 'fst m64',                   8, '', 'fst qword ptr [0x8148]'),
+ ('P', 'fst st(1)',                 3, '', 'fst st(1)'),
+ ('P', 'fld st + fstp m32',        11, '', 'fld st(0)\n fstp dword ptr [0x8140]'),
+ ('P', 'fld st + fstp m80',        10, '', 'fld st(0)\n fstp tbyte ptr [0x8150]'),
+ ('P', 'fild m16 + fstp st',       16, '', 'fild word ptr [0x8120]\n fstp st(0)'),
+ ('P', 'fild m32 + fstp st',       12, '', 'fild dword ptr [0x8124]\n fstp st(0)'),
+ ('P', 'fild m64 + fstp st',       13, '', 'fild qword ptr [0x8130]\n fstp st(0)'),
+ ('P', 'fist m16',                 29, '', 'fist word ptr [0x8140]'),
+ ('P', 'fist m32',                 28, '', 'fist dword ptr [0x8140]'),
+ ('P', 'fld st + fistp m64',       32, '', 'fld st(0)\n fistp qword ptr [0x8148]'),
+ ('P', 'fbld + fstp st',           73, '', 'fbld tbyte ptr [0x8130]\n fstp st(0)'),
+ ('P', 'fld st + fbstp',          176, '', 'fld st(0)\n fbstp tbyte ptr [0x8150]'),
+ ('P', 'fadd m32',                  8, '', 'fadd dword ptr [0x8100]'),
+ ('P', 'fadd m64',                  8, '', 'fadd qword ptr [0x8108]'),
+ ('P', 'fadd st, st(1)',            8, '', 'fadd st, st(1)'),
+ ('P', 'fiadd m16',                20, '', 'fiadd word ptr [0x8120]'),
+ ('P', 'fiadd m32',                19, '', 'fiadd dword ptr [0x8124]'),
+ ('P', 'fmul m32',                 11, '', 'fmul dword ptr [0x8100]'),
+ ('P', 'fmul m64',                 14, '', 'fmul qword ptr [0x8108]'),
+ ('P', 'fmul st, st(1)',           16, '', 'fmul st, st(1)'),
+ ('P', 'fimul m16',                23, '', 'fimul word ptr [0x8120]'),
+ ('P', 'fdiv m32',                 73, '', 'fdiv dword ptr [0x8100]'),
+ ('P', 'fdiv m64',                 73, '', 'fdiv qword ptr [0x8108]'),
+ ('P', 'fdiv st, st(1)',           73, '', 'fdiv st, st(1)'),
+ ('P', 'fidiv m16',                85, '', 'fidiv word ptr [0x8120]'),
+ ('P', 'fcom m32',                  4, '', 'fcom dword ptr [0x8100]'),
+ ('P', 'fcom m64',                  4, '', 'fcom qword ptr [0x8108]'),
+ ('P', 'fcom st(1)',                4, '', 'fcom st(1)'),
+ ('P', 'ficom m16',                16, '', 'ficom word ptr [0x8120]'),
+ ('P', 'fnstsw ax',                 3, '', 'fnstsw ax'),
+ ('P', 'fnstsw m16',                3, '', 'fnstsw word ptr [0x8140]'),
+ ('P', 'fnstcw m16',                3, '', 'fnstcw word ptr [0x8140]'),
+ ('P', 'fldcw m16',                 4, '', 'fldcw word ptr [0x8128]'),
+ ('P', 'fxch st(1)',                4, '', 'fxch st(1)'),
+ ('P', 'fchs',                      6, '', 'fchs'),
+ ('P', 'fabs',                      3, '', 'fabs'),
+ ('P', 'fld1 + fstp st',            7, '', 'fld1\n fstp st(0)'),
+ ('P', 'fldz + fstp st',            7, '', 'fldz\n fstp st(0)'),
+ ('P', 'fsqrt',                    83, '', 'fsqrt'),
+ ('P', 'fnclex',                    7, '', 'fnclex'),
+ ('P', 'fwait',                     1, '', 'fwait'),
+ # environment / state (real mode; i486 range minimum = protected mode); FNSAVE with its inverse FRSTOR
+ ('P', 'fnstenv m',                56, '', 'fnstenv [0x8200]'),
+ ('P', 'fnstenv m (66)',           56, '', '.byte 0x66\n fnstenv [0x8200]'),
+ ('P', 'fldenv m',                 34, 'fnstenv [0x8280]\n fldenv [0x8280]', 'fldenv [0x8280]'),
+ ('P', 'fldenv m (66)',            34, '.byte 0x66\n fnstenv [0x8280]\n .byte 0x66\n fldenv [0x8280]',
+  '.byte 0x66\n fldenv [0x8280]'),
+ ('P', 'fnsave + frstor',         263, '', 'fnsave [0x8300]\n frstor [0x8300]'),
+ ('P', 'fnsave + frstor (66)',    263, '', '.byte 0x66\n fnsave [0x8300]\n .byte 0x66\n frstor [0x8300]'),
+]
+
 # protected mode (16-bit code, CPL 0; descriptors already accessed): i486 protected-mode
 # clocks of Table 10.1.  GDT: 08 code (base 10000), 10 data (base 10000), 18 data DPL 3
 # (VERR / LAR targets), 20 call gate -> 08:fng, 28 LDT, 30 TSS (available), 38 TSS (busy)
@@ -330,17 +408,22 @@ def asm(src, path):
 
 def main():
     args = sys.argv[1:]
-    verbose, lat = False, 1
+    global SIM
+    verbose, lat, fpu = False, 1, False
     while args and args[0].startswith('-'):
         if args[0] == '-v':
             verbose = True; args = args[1:]
+        elif args[0] == '-f':
+            fpu = True; args = args[1:]
         elif args[0] == '-l':
             lat = int(args[1]); args = args[2:]
     flt = args[0] if args else ''
     tmp = tempfile.mkdtemp(prefix='clk486_')
     jobs = []        # (kind, name, i486 clocks, files, repeat count, padding, instructions per body)
-    for i, c in enumerate(CASES):
+    for i, c in enumerate(FPCASES if fpu else CASES):
         kind, name, clk, setup, body = c[:5]
+        if fpu:
+            setup = FPSET + '\n' + setup
         pad = c[5] if len(c) > 5 else 0          # NOP bytes / extra instructions inside the body
         div = c[6] if len(c) > 6 else 1          # copies of the instruction in the body
         if flt and flt not in name:
@@ -348,7 +431,7 @@ def main():
         fs = [asm(prog(setup, body, n, k), os.path.join(tmp, f'c{i}_{n}_{k}'))
               for n in (N, 2 * N) for k in (K, 2 * K)]
         jobs.append((kind, name, clk, fs, N, pad, div))
-    for i, c in enumerate(PMCASES):
+    for i, c in enumerate([] if fpu else PMCASES):
         kind, name, clk, setup, body = c[:5]
         pad = c[5] if len(c) > 5 else 0
         if flt and flt not in name:
@@ -356,7 +439,7 @@ def main():
         fs = [asm(prog(setup, body, n, k, pm=True), os.path.join(tmp, f'p{i}_{n}_{k}'))
               for n in (32, 64) for k in (K, 2 * K)]
         jobs.append((kind, name, clk, fs, 32, pad, 1))
-    for i, (kind, name, clk, setup, ins) in enumerate(STRINGS):
+    for i, (kind, name, clk, setup, ins) in enumerate([] if fpu else STRINGS):
         if flt and flt not in name:
             continue
         fs = [asm(sprog(setup, ins, n, k), os.path.join(tmp, f's{i}_{n}_{k}'))
@@ -394,6 +477,7 @@ def main():
             print(l)
     np = sum(1 for j in jobs if j[0] == 'P')
     print(f'clock parity: {"PASS" if not bad else "FAIL"} ({np - len(bad)} / {np} forms within i486 clocks)')
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == '__main__':

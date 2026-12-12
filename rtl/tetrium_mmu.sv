@@ -7,7 +7,8 @@
 //    Entry {tag, ppn, U, W, D, PCD, PWT} in distributed RAM (one RAM per way and read
 //    port), valid bits and LRU bits in flip-flops (CR3 write: flash clear).
 //    U / W are the combined (most restrictive) PDE and PTE bits.
-//  * read ports: D (M-stage replay), F (fetch page change), K (walker, TR6)
+//  * one read port, shared: K (walker (also fetch page changes), TR6, INVLPG) before D
+//    (M-stage replay: waits a cycle while K has it)
 //  * data micro-TLB (checked in A2 for the primary and secondary address): 2^UT_SB sets x
 //    UT_WAYS ways (default 16 x 1), set = linear[12 +: UT_SB], each entry a copy of one TLB
 //    entry with its way; a TLB write to that entry drops it, INVLPG, a CR3 write, a TR6
@@ -53,6 +54,7 @@ module tetrium_mmu (
     // D port (M-stage replay lookup)
     input  logic [31:12] dl_a,
     input  logic        dl_touch,        // the lookup is used: touch its LRU bits
+    output logic        dl_gnt,          // the D port has the RAM this cycle (else the replay waits)
     output logic        dl_hit,
     output logic [1:0]  dl_way,
     output logic [41:0] dl_e,
@@ -60,12 +62,6 @@ module tetrium_mmu (
     input  logic        dl_wr,
     output logic        dl_okp,          //   hit with the rights (and D) of that access
     output logic        dl_okw,          //   hit with write rights and D (its secondary store)
-    // F port (fetch page change)
-    input  logic [31:12] fl_a,
-    input  logic        fl_touch,
-    output logic        fl_hit,
-    output logic [1:0]  fl_way,
-    output logic [41:0] fl_e,
     // LRU touches of micro-TLB hits: {valid, set, way} x 3 (fetch, data primary, secondary)
     input  logic [2:0]  lt_v,
     input  logic [14:0] lt_sw,           // per touch {set[2:0], way[1:0]}
@@ -75,8 +71,11 @@ module tetrium_mmu (
     output logic [(1<<`UT_SB)*`UT_WAYS*42-1:0] ut_e,
     output logic [(1<<`UT_SB)*`UT_WAYS*3-1:0]  ut_lo,
     output logic [(1<<`UT_SB)*`UT_WAYS*2-1:0]  ut_w,
+    output logic        ut_we,           // entry write (A keeps LUT RAM copies of the entries)
+    output logic [4:0]  ut_wa,           //   entry index [set * UT_WAYS + way]
+    output logic [41:0] ut_wd,
     input  logic [1:0]    ut_tv,           // micro-TLB hits used (uop leaving M): {secondary, primary}
-    input  logic [7:0]    ut_tsw,          //   entry index each
+    input  logic [9:0]    ut_tsw,          //   entry index each
     input  logic        lpp_ld,          // load the micro-TLB from {lp_vpn, lp_e, lp_way}
     input  logic        lps_ld,
     input  logic [31:12] lp_vpn,
@@ -92,7 +91,7 @@ module tetrium_mmu (
     input  logic        e_wr,
     input  logic        e_user,          // CPL 3 and not an implicit supervisor access
     input  logic        e_cpl3,          // error code U/S
-    output logic        e_done,          // one cycle: e_ok / e_err / walk result
+    output logic        e_done,          // one cycle: the walk for E is done (w_ok / w_err / w_e)
     input  logic        f_req,
     input  logic [31:12] f_a,
     input  logic        f_user,
@@ -126,26 +125,34 @@ module tetrium_mmu (
   logic [1:0]  tlb_ww;
   logic [41:0] tlb_wd;
   logic        tlb_wv;             // valid bit written
-  logic [31:12] k_a;               // K port address
-  logic [41:0] rd [3][4];          // [port D/F/K][way]
+  logic [31:12] kaq;               // K port address: TR6's / INVLPG's (a cycle after the input), the walk's (W_LK)
+  logic        k_use;              // K has the read port (registered: TR6 / INVLPG, W_LK)
+  // TR6 / TR7 writes and INVLPG act one cycle after exec's outputs (registered here: the lookup
+  // address is one register, kaq, its select one too; MOV TRn and INVLPG are serializing)
+  logic        trw, trs7, inv;
+  logic [31:0] trd;
+  wire  [31:12] inva = kaq;
+  logic [41:0] rd [4];             // [way]: the entries of set t_a[14:12]
+  logic [31:12] t_a;               // the page looked up: K's (k_use), else D's
+  logic [3:0]  teq;                // per way: its tag is t_a's (one compare for D, K, TR6, INVLPG)
   genvar gw;
   generate
   for (gw = 0; gw < 4; gw = gw + 1) begin : g_way
-    logic [3*42-1:0] r3;
-    tetrium_lutram #(.AW(3), .DW(42), .NR(3)) u_t (
+    logic [41:0] r1;
+    tetrium_lutram #(.AW(3), .DW(42), .NR(1)) u_t (
         .clk(clk), .clr(1'b0), .we(tlb_we && tlb_ww == 2'(gw)), .waddr(tlb_ws), .wdata(tlb_wd),
-        .raddr({k_a[14:12], fl_a[14:12], dl_a[14:12]}), .rdata(r3));
-    assign rd[0][gw] = r3[0 +: 42];
-    assign rd[1][gw] = r3[42 +: 42];
-    assign rd[2][gw] = r3[84 +: 42];
+        .raddr(t_a[14:12]), .rdata(r1));
+    assign rd[gw] = r1;
   end
   endgenerate
-  // lookup on port p: {hit, way, entry}
-  function automatic logic [44:0] look(input int p, input logic [31:12] a);
+  assign t_a = k_use ? kaq : dl_a;
+  always_comb for (int i = 0; i < 4; i++) teq[i] = (etag(rd[i]) == t_a[31:15]);
+  // lookup of t_a: {hit, way, entry}
+  function automatic logic [44:0] look();
     logic h; logic [1:0] w; logic [41:0] e;
-    h = 1'b0; w = 2'd0; e = rd[p][0];
+    h = 1'b0; w = 2'd0; e = rd[0];
     for (int i = 3; i >= 0; i--)
-      if (tv[a[14:12]][i] && etag(rd[p][i]) == a[31:15]) begin h = 1'b1; w = 2'(i); e = rd[p][i]; end
+      if (tv[t_a[14:12]][i] && teq[i]) begin h = 1'b1; w = 2'(i); e = rd[i]; end
     return {h, w, e};
   endfunction
   // physical page as used (A20M#: bit 20 masked; the TLB keeps the entry as written)
@@ -155,22 +162,19 @@ module tetrium_mmu (
     r[E_PPN + 8] = e[E_PPN + 8] && !a20m;
     return r;
   endfunction
-  wire [44:0] dl_r = look(0, dl_a);
-  wire [44:0] fl_r = look(1, fl_a);
+  wire [44:0] dl_r = look();          // (D's when dl_gnt, else K's)
   assign {dl_hit, dl_way} = dl_r[44:42];
-  assign {fl_hit, fl_way} = fl_r[44:42];
   assign dl_e = am(dl_r[41:0]);
-  assign fl_e = am(fl_r[41:0]);
   // D port rights per way, in parallel with the way select
   always_comb begin
     dl_okp = 1'b0; dl_okw = 1'b0;
     for (int i = 0; i < 4; i++)
-      if (tv[dl_a[14:12]][i] && etag(rd[0][i]) == dl_a[31:15]) begin
-        dl_okp = dl_okp | (perm_ok(rd[0][i], dl_user, dl_wr) && (!dl_wr || rd[0][i][E_D]));
-        dl_okw = dl_okw | (perm_ok(rd[0][i], dl_user, 1'b1) && rd[0][i][E_D]);
+      if (tv[t_a[14:12]][i] && teq[i]) begin
+        dl_okp = dl_okp | (perm_ok(rd[i], dl_user, dl_wr) && (!dl_wr || rd[i][E_D]));
+        dl_okw = dl_okw | (perm_ok(rd[i], dl_user, 1'b1) && rd[i][E_D]);
       end
   end
-  wire [44:0] kl = look(2, k_a);
+  wire [44:0] kl = dl_r;
   wire        k_hit = kl[44];
   wire [1:0]  k_way = kl[43:42];
   wire [41:0] k_e   = kl[41:0];
@@ -197,24 +201,44 @@ module tetrium_mmu (
   logic [31:0] tr6_q, tr7_q;
   assign tr6 = tr6_q;
   assign tr7 = tr7_q;
-  wire tr6_wr = tr_we && !tr_sel7 && !tr_d[0];      // TLB write
-  wire tr6_lk = tr_we && !tr_sel7 &&  tr_d[0];      // TLB lookup
+  wire tr6_wr = trw && !trs7 && !trd[0];      // TLB write
+  wire tr6_lk = trw && !trs7 &&  trd[0];      // TLB lookup
   // attribute pair match (Table 10-4): 00 never, 01 bit clear, 10 bit set, 11 either
   function automatic logic pmatch(input logic [1:0] pr, input logic b);
     return pr[1] && b || pr[0] && !b;
   endfunction
+  // The lookup's per-way match and the entries are registered; its results (TR7, the TR6
+  // attributes, the LRU touch) are written one cycle later (MOV TR6 is serializing: nothing
+  // reads TR6 / TR7 or uses the TLB in that cycle), keeping the compare off those registers
+  logic [3:0]  tl_m;                // per way: the lookup matches (this cycle, t_a = trd)
+  logic [3:0]  tlm_q;
+  logic [24:0] tle_q [4];           // entries without the tag: {PPN, U, W, D, PCD, PWT}
+  logic        tlk_q;               // a TR6 lookup was made last cycle
+  logic [2:0]  tls_q;               // its set
+  always_comb
+    for (int i = 0; i < 4; i++)
+      tl_m[i] = teq[i] && (tv[trd[14:12]][i] == trd[11]) &&          // (t_a = trd[31:12] with trw)
+                pmatch(trd[10:9], rd[i][E_D]) && pmatch(trd[8:7], rd[i][E_U]) &&
+                pmatch(trd[6:5], rd[i][E_W]);
+  always_ff @(posedge clk) begin
+    tlm_q <= tl_m;
+    for (int i = 0; i < 4; i++) tle_q[i] <= rd[i][24:0];
+    tlk_q <= !rst && tr6_lk;
+    tls_q <= trd[14:12];
+  end
   logic        tl_hit;
   logic [1:0]  tl_way;
-  logic [41:0] tl_e;
+  logic [24:0] tl_e;
   always_comb begin
-    tl_hit = 1'b0; tl_way = 2'd0; tl_e = rd[2][0];
+    tl_hit = 1'b0; tl_way = 2'd0; tl_e = tle_q[0];
     for (int i = 3; i >= 0; i--)
-      if (etag(rd[2][i]) == tr_d[31:15] && (tv[tr_d[14:12]][i] == tr_d[11]) &&
-          pmatch(tr_d[10:9], rd[2][i][E_D]) && pmatch(tr_d[8:7], rd[2][i][E_U]) &&
-          pmatch(tr_d[6:5], rd[2][i][E_W])) begin
-        tl_hit = 1'b1; tl_way = 2'(i); tl_e = rd[2][i];
-      end
+      if (tlm_q[i]) begin tl_hit = 1'b1; tl_way = 2'(i); tl_e = tle_q[i]; end
   end
+`ifdef SIM
+  always_ff @(posedge clk) if (!rst) begin
+    if (tlk_q && (trw || inv)) $fatal(1, "mmu: TR6 / INVLPG right after a TR6 lookup");
+  end
+`endif
 
   // ---------------------------------------------------------------- walker
   typedef enum logic [3:0] {W_IDLE, W_LK, W_LK2, W_DR, W_PDE, W_PTE, W_WPDE, W_WPTE, W_FIN, W_DONE} ws_t;
@@ -229,10 +253,32 @@ module tetrium_mmu (
   logic [2:0]  r_err;
   logic [41:0] r_e;
   logic [1:0]  r_way;
-  assign k_a = tr_we ? tr_d[31:12] : invlpg_v ? invlpg_a : rq_a;
+  wire         kblk = tr_we || invlpg_v || trw || inv;         // (no walk accepted meanwhile)
+  wire         w_acc = (ws == W_IDLE) && (e_req || f_req) && !kblk;
+  wire         tr6_wi = tr_we && !tr_sel7 && !tr_d[0];         // (a TLB write / INVLPG as it arrives: the
+  wire         k_ki   = invlpg_v || tr6_wi;                    //  micro-TLBs are dropped then too)
+  always_ff @(posedge clk) begin
+    trw <= !rst && tr_we; trs7 <= tr_sel7; trd <= tr_d; inv <= !rst && invlpg_v;
+    if (tr_we) kaq <= tr_d[31:12];
+    else if (invlpg_v) kaq <= invlpg_a;
+    else if (w_acc) kaq <= e_req ? e_a : f_a;
+    k_use <= !rst && (tr_we || invlpg_v || w_acc);
+  end
+`ifdef SIM
+  always_ff @(posedge clk) if (!rst) begin
+    if ((tr_we || invlpg_v) && (ws == W_LK)) $fatal(1, "mmu: TR6 / INVLPG during a walk's lookup");
+    if ((ws == W_LK) && (!k_use || kaq != rq_a)) $fatal(1, "mmu: W_LK without the walk's address on the K port");
+    if ((tr_we || invlpg_v) && (trw || inv)) $fatal(1, "mmu: TR6 / INVLPG on the cycle after another");
+    if ((trw || inv) && !k_use) $fatal(1, "mmu: TR6 / INVLPG without the K port");
+    if (k_ki && dl_touch && dl_gnt) $fatal(1, "mmu: a D lookup used as INVLPG / a TR6 write arrives");
+  end
+`endif
+  // (the D port also waits as TR6 / INVLPG arrive, as before: its lookup then would be of the
+  //  TLB before the change; only the RAM address select, k_use, is registered)
+  assign dl_gnt = !(k_use || tr_we || invlpg_v);
   wire [41:0] wk_e = {rq_a[31:15], pte[31:12], pde[2] & pte[2], pde[1] & pte[1], pte[6] | rq_wr, pte[4], pte[3]};
   wire [1:0]  fin_way = lk_hit ? lk_way : victim(tv[rq_a[14:12]], lru[rq_a[14:12]]);
-  assign f_acc    = (ws == W_IDLE) && f_req && !e_req && !tr_we && !invlpg_v;
+  assign f_acc    = w_acc && !e_req;
   assign e_done   = (ws == W_DONE) && !rq_f;
   assign f_done   = (ws == W_DONE) && rq_f;
   assign w_ok     = r_ok;
@@ -284,7 +330,7 @@ module tetrium_mmu (
     always_comb begin
       we = '0; wa = rq_a[12 +: L2S]; wd = {1'b1, rq_a[31 -: L2T], wk_e[24:0]};
       if (l2_clr) begin we = '1; wa = l2_cnt; wd = '0; end
-      else if (invlpg_v || tr6_wr) begin we = '1; wa = invlpg_v ? invlpg_a[12 +: L2S] : tr_d[12 +: L2S]; wd = '0; end
+      else if (inv || tr6_wr) begin we = '1; wa = inv ? inva[12 +: L2S] : trd[12 +: L2S]; wd = '0; end
       else if (ws == W_FIN && !l2_nof) begin
         for (int i = 0; i < L2W; i++) we[i] = (L2W == 1) || ((hq ? hwq : rr) == i[L2WN-1:0]);
       end
@@ -299,7 +345,7 @@ module tetrium_mmu (
       if (rst || flush_all) begin l2_clr <= 1'b1; l2_cnt <= '0; end
       else if (l2_clr) begin l2_cnt <= l2_cnt + 1'b1; if (&l2_cnt) l2_clr <= 1'b0; end
       if (ws == W_IDLE) l2_nof <= 1'b0;
-      else if (flush_all || invlpg_v || tr6_wr) l2_nof <= 1'b1;
+      else if (flush_all || inv || tr6_wr) l2_nof <= 1'b1;
       if (ws == W_LK2) begin hq <= l2_hit; hwq <= he; end
       if (rst) rr <= '0;
       else if (ws == W_FIN && !l2_nof && !hq) rr <= rr + 1'b1;
@@ -314,10 +360,10 @@ module tetrium_mmu (
   always_comb begin
     tlb_we = 1'b0; tlb_ws = rq_a[14:12]; tlb_ww = fin_way; tlb_wd = wk_e; tlb_wv = 1'b1;
     if (tr6_wr) begin
-      tlb_we = 1'b1; tlb_ws = tr_d[14:12];
-      tlb_ww = tr7_q[4] ? tr7_q[3:2] : victim(tv[tr_d[14:12]], lru[tr_d[14:12]]);
-      tlb_wd = {tr_d[31:15], tr7_q[31:12], tr_d[8], tr_d[6], tr_d[10], tr7_q[11], tr7_q[10]};
-      tlb_wv = tr_d[11];
+      tlb_we = 1'b1; tlb_ws = trd[14:12];
+      tlb_ww = tr7_q[4] ? tr7_q[3:2] : victim(tv[trd[14:12]], lru[trd[14:12]]);
+      tlb_wd = {trd[31:15], tr7_q[31:12], trd[8], trd[6], trd[10], tr7_q[11], tr7_q[10]};
+      tlb_wv = trd[11];
     end else if (ws == W_FIN) tlb_we = 1'b1;
   end
   // (the micro-TLBs hold masked pages: dropped when A20M# changes too)
@@ -326,7 +372,7 @@ module tetrium_mmu (
   wire lpk = lp_kill || a20_c;
   assign tw_v     = tlb_we;
   assign tw_sw    = {tlb_ws, tlb_ww};
-  assign lpf_kill = flush_all || invlpg_v || tr6_wr || lpk;
+  assign lpf_kill = flush_all || inv || tr6_wr || k_ki || lpk;
 
   // ---------------------------------------------------------------- data micro-TLB
   // 2^UT_SB sets (linear[12 +: UT_SB]; 3: the TLB's set; 4: one bit more) x UT_WAYS ways, each entry a copy
@@ -362,32 +408,71 @@ module tetrium_mmu (
   endfunction
   // (loads are registered: they come from the TLB lookup / walk result paths; dropped when
   // the TLB entry is rewritten meanwhile: the copy would be stale)
-  logic        ld_q;
+  logic        ld_q, ld_sec;
   logic [31:12] ld_vpn;
   logic [41:0] ld_e;
   logic [1:0]  ld_way;
   always_ff @(posedge clk) begin
-    ld_q <= (lpp_ld || lps_ld) && !(rst || flush_all || invlpg_v || tr6_wr || lpk) &&
+    ld_q <= (lpp_ld || lps_ld) && !(rst || flush_all || inv || tr6_wr || k_ki || lpk) &&
             !(tlb_we && tlb_ws == lp_vpn[14:12] && tlb_ww == lp_way);
     ld_vpn <= lp_vpn; ld_e <= lp_e; ld_way <= lp_way;
+    ld_sec <= lps_ld && !lpp_ld;
   end
   // the entry a load writes: one select bit per entry, from compares with constants (a
   // computed index times the entry width became a DSP multiplier in Quartus, 7 ns)
   int          ld_s;
   logic [1:0]  ld_w;
   logic [UN-1:0] ld_sel;
+  // (A's LUT RAM copies of the entries: the same writes)
+  assign ut_we = ld_q;
+  assign ut_wa = (UWY == 2) ? {4'(ld_s), ld_w[0]} : (UWY == 4) ? {3'(ld_s), ld_w} : 5'(ld_s);
+  assign ut_wd = ld_e;
+  // 16 x 2 (agu: the data is selected by a micro-tag, linear[19:16], before the full tag compare):
+  // the valid ways of a set never share a micro-tag.  A load goes to the way whose micro-tag is
+  // the page's (the page itself with other rights, or a page to replace), else an invalid way,
+  // else the replacement way; UT_SEC0 (the secondary address reads way 0 only): a secondary load
+  // goes to way 0 and drops way 1 if its micro-tag is the page's.  The micro-tags: LUT RAM, one
+  // per way (no copy of the tags here).
+  localparam bit U2M = (UWY == 2) && (USB == 4);
+  localparam bit US0 = U2M && (`UT_SEC0 != 0);
+  logic [3:0]  ld_mt0, ld_mt1;
+  logic        ld_v0, ld_v1, ld_m0, ld_m1;
+  // (one LUT RAM for both ways, 16 x 8: a load rewrites the set's word, the other way's micro-tag as read)
+  generate if (U2M) begin : g_umt
+    tetrium_lutram #(.AW(4), .DW(8), .NR(1)) u_mt (.clk(clk), .clr(1'b0), .we(ld_q),
+        .waddr(ld_vpn[15:12]), .wdata({ld_w[0] ? ld_vpn[19:16] : ld_mt1, ld_w[0] ? ld_mt0 : ld_vpn[19:16]}),
+        .raddr(ld_vpn[15:12]), .rdata({ld_mt1, ld_mt0}));
+  end else begin : g_nomt
+    assign ld_mt0 = '0; assign ld_mt1 = '0;
+  end endgenerate
   always_comb begin
     ld_s = uset(ld_vpn);
     ld_w = uvict(ulru[ld_s]);
-    // (descending: the lowest invalid way, then the lowest way already holding the page)
-    for (int q = UN - 1; q >= 0; q--) if ((q / UWY) == ld_s && !ut_v[q]) ld_w = 2'(q % UWY);
-    for (int q = UN - 1; q >= 0; q--)
-      if ((q / UWY) == ld_s && ut_v[q] && etag(ut_e[q * 42 +: 42]) == ld_vpn[31:15] && ut_lo[q * 3 +: 3] == ld_vpn[14:12])
-        ld_w = 2'(q % UWY);
+    ld_v0 = 1'b0; ld_v1 = 1'b0;
+    for (int q = 0; q < UN; q++)
+      if ((q / UWY) == ld_s) begin
+        if ((q % UWY) == 0) ld_v0 = ut_v[q];
+        if ((q % UWY) == 1) ld_v1 = ut_v[q];
+      end
+    ld_m0 = ld_v0 && ld_mt0 == ld_vpn[19:16];
+    ld_m1 = ld_v1 && ld_mt1 == ld_vpn[19:16];
+    if (U2M) begin
+      if (!ld_v1) ld_w = 2'd1;
+      if (!ld_v0) ld_w = 2'd0;
+      if (ld_m1) ld_w = 2'd1;
+      if (ld_m0) ld_w = 2'd0;
+      if (US0 && ld_sec) ld_w = 2'd0;
+    end else begin
+      // (descending: the lowest invalid way, then the lowest way already holding the page)
+      for (int q = UN - 1; q >= 0; q--) if ((q / UWY) == ld_s && !ut_v[q]) ld_w = 2'(q % UWY);
+      for (int q = UN - 1; q >= 0; q--)
+        if ((q / UWY) == ld_s && ut_v[q] && etag(ut_e[q * 42 +: 42]) == ld_vpn[31:15] && ut_lo[q * 3 +: 3] == ld_vpn[14:12])
+          ld_w = 2'(q % UWY);
+    end
     for (int q = 0; q < UN; q++) ld_sel[q] = ((q / UWY) == ld_s) && ((q % UWY) == int'(ld_w));
   end
   always_ff @(posedge clk) begin
-    if (rst || flush_all || invlpg_v || tr6_wr || lpk) begin
+    if (rst || flush_all || inv || tr6_wr || k_ki || lpk) begin
       for (int i = 0; i < UN; i++) ut_v[i] <= 1'b0;
     end else begin
       for (int i = 0; i < UN; i++)
@@ -396,11 +481,14 @@ module tetrium_mmu (
         // (a load dropped by a TLB write to its entry in the same cycle still replaces the
         //  entry's contents: it is left invalid, whatever it held before)
         if (ld_q && ld_sel[q]) ut_v[q] <= !(tlb_we && tlb_ws == ld_vpn[14:12] && tlb_ww == ld_way);
+      // (UT_SEC0: a secondary load into way 0 drops way 1 holding its micro-tag)
+      for (int q = 0; q < UN; q++)
+        if (US0 && ld_q && ld_sec && ld_m1 && (q / UWY) == ld_s && (q % UWY) == 1) ut_v[q] <= 1'b0;
     end
     for (int q = 0; q < UN; q++)
       if (ld_q && ld_sel[q]) begin ut_e_q[q * 42 +: 42] <= ld_e; ut_lo_q[q * 3 +: 3] <= ld_vpn[14:12]; ut_w[q * 2 +: 2] <= ld_way; end
     for (int t = 0; t < 2; t++)
-      if (ut_tv[t]) ulru[int'(ut_tsw[t*4 +: 4]) / UWY] <= utouch(ulru[int'(ut_tsw[t*4 +: 4]) / UWY], 2'(int'(ut_tsw[t*4 +: 4]) % UWY));
+      if (ut_tv[t]) ulru[int'(ut_tsw[t*5 +: 5]) / UWY] <= utouch(ulru[int'(ut_tsw[t*5 +: 5]) / UWY], 2'(int'(ut_tsw[t*5 +: 5]) % UWY));
     if (ld_q) ulru[ld_s] <= utouch(ulru[ld_s], ld_w);
   end
 
@@ -415,10 +503,10 @@ module tetrium_mmu (
   logic        c_inv;
   logic [31:12] c_ia;
   always @(posedge clk) begin
-    if (!rst && tlb_we && tlb_wv && !tr_we)
+    if (!rst && tlb_we && tlb_wv && !trw)
       for (int i = 0; i < 4; i++)
         if (i != int'(tlb_ww) && tv[tlb_ws][i] && etag(c_e[tlb_ws][i]) == etag(tlb_wd) &&
-            !(invlpg_v && invlpg_a[14:12] == tlb_ws))
+            !(inv && inva[14:12] == tlb_ws))
           $fatal(1, "mmu: TLB fill of page %05x into way %0d: way %0d of set %0d holds it already",
                  {etag(tlb_wd), tlb_ws}, tlb_ww, i, tlb_ws);
     if (!rst && c_inv)
@@ -431,9 +519,20 @@ module tetrium_mmu (
           $fatal(1, "mmu: cycle %0d: data micro-TLB entry %0d (page %05x) is not a copy of a valid TLB entry (set %0d way %0d: valid %0d, %011x; copy %011x)",
                  pcyc, q, {etag(ut_e[q * 42 +: 42]), ut_lo[q * 3 +: 3]}, ut_lo[q * 3 +: 3], ut_w[q * 2 +: 2],
                  tv[ut_lo[q * 3 +: 3]][ut_w[q * 2 +: 2]], c_e[ut_lo[q * 3 +: 3]][ut_w[q * 2 +: 2]], ut_e[q * 42 +: 42]);
+    // (16 x 2: the valid ways of a set have different micro-tags; the fill rule's copies agree)
+    if (!rst && U2M)
+      for (int q = 0; q < UN; q += 2) begin
+        if (ut_v[q] && ut_v[q + 1] && ut_e[q * 42 + 26 +: 4] == ut_e[(q + 1) * 42 + 26 +: 4])
+          $fatal(1, "mmu: cycle %0d: data micro-TLB set %0d: both ways have micro-tag %x (pages %05x %05x)",
+                 pcyc, q / 2, ut_e[q * 42 + 26 +: 4], {etag(ut_e[q * 42 +: 42]), ut_lo[q * 3 +: 3]},
+                 {etag(ut_e[(q + 1) * 42 +: 42]), ut_lo[(q + 1) * 3 +: 3]});
+      end
+    if (!rst && U2M && ((ld_v0 && ld_mt0 != ut_e[(ld_s * 2) * 42 + 26 +: 4]) ||
+                        (ld_v1 && ld_mt1 != ut_e[(ld_s * 2 + 1) * 42 + 26 +: 4])))
+      $fatal(1, "mmu: cycle %0d: data micro-TLB set %0d: micro-tag copy differs", pcyc, ld_s);
     if (tlb_we) c_e[tlb_ws][tlb_ww] <= tlb_wd;
-    c_inv <= !rst && invlpg_v && !flush_all;
-    c_ia  <= invlpg_a;
+    c_inv <= !rst && inv && !flush_all;
+    c_ia  <= inva;
   end
   logic ptr;
   int pcyc = 0;
@@ -452,8 +551,8 @@ module tetrium_mmu (
   logic [4:0]  tq_v;
   logic [24:0] tq_sw;          // {F, D, lt2, lt1, lt0} x {set, way}
   always_ff @(posedge clk) begin
-    tq_v  <= rst ? 5'h0 : {fl_touch && fl_hit, dl_touch && dl_hit, lt_v};
-    tq_sw <= {fl_a[14:12], fl_way, dl_a[14:12], dl_way, lt_sw};
+    tq_v  <= rst ? 5'h0 : {1'b0, dl_touch && dl_gnt && dl_hit, lt_v};      // (F: none, the walker's lookup touches)
+    tq_sw <= {5'd0, dl_a[14:12], dl_way, lt_sw};
   end
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -461,8 +560,8 @@ module tetrium_mmu (
       ws <= W_IDLE;
       tr6_q <= '0; tr7_q <= '0;
     end else begin
-      // LRU: micro-TLB hits, D / F lookups used, walker hits and fills, TR6 operations.
-      // One touch per cycle, the highest of: TR6 > TLB write > walker hit > F > D > the
+      // LRU: micro-TLB hits, D lookups used, walker hits and fills, TR6 operations.
+      // One touch per cycle, the highest of: TR6 > TLB write > walker hit > D > the
       // micro-TLB hits (several in a cycle only with paging on, where the LRU order is an
       // approximation of the i486's per-access lookups anyway; TR6 / TR7 tests see one)
       begin
@@ -471,7 +570,7 @@ module tetrium_mmu (
         for (int t = 0; t < 5; t++) begin sv[t] = tq_v[t]; ss[t] = tq_sw[t*5+2 +: 3]; sw[t] = tq_sw[t*5 +: 2]; end
         sv[5] = (ws == W_LK2) && lk_hit; ss[5] = rq_a[14:12];   sw[5] = lk_way;
         sv[6] = tlb_we;                  ss[6] = tlb_ws;        sw[6] = tlb_ww;
-        sv[7] = tr6_lk && tl_hit;        ss[7] = tr_d[14:12];   sw[7] = tl_way;
+        sv[7] = tlk_q && tl_hit;         ss[7] = tls_q;         sw[7] = tl_way;
         uv = 1'b0; us = 3'd0; uw = 2'd0;
         for (int t = 0; t < 8; t++) if (sv[t]) begin uv = 1'b1; us = ss[t]; uw = sw[t]; end
         for (int s = 0; s < 8; s++)
@@ -480,32 +579,33 @@ module tetrium_mmu (
       // valid bits
       if (flush_all) for (int s = 0; s < 8; s++) tv[s] <= 4'h0;
       else begin
-        if (invlpg_v)
+        if (inv)
           for (int i = 0; i < 4; i++)
-            if (etag(rd[2][i]) == invlpg_a[31:15]) tv[invlpg_a[14:12]][i] <= 1'b0;
+            if (teq[i]) tv[inva[14:12]][i] <= 1'b0;      // (t_a = inva)
         if (tlb_we) tv[tlb_ws][tlb_ww] <= tlb_wv;
       end
       // test registers
-      if (tr_we) begin
-        if (tr_sel7) tr7_q <= tr_d;
+      if (trw) begin
+        if (trs7) tr7_q <= trd;
         else begin
-          tr6_q <= tr_d;
-          if (tr6_lk) begin
-            tr7_q[9:7] <= {lru[tr_d[14:12]][2], lru[tr_d[14:12]][1], lru[tr_d[14:12]][0]};
-            tr7_q[4]   <= tl_hit;
-            if (tl_hit) begin
-              tr7_q[31:12] <= tl_e[E_PPN +: 20];
-              tr7_q[11]    <= tl_e[E_PCD];
-              tr7_q[10]    <= tl_e[E_PWT];
-              tr7_q[3:2]   <= tl_way;
-              tr6_q[11:5]  <= {1'b1, tl_e[E_D], !tl_e[E_D], tl_e[E_U], !tl_e[E_U], tl_e[E_W], !tl_e[E_W]};
-            end
-          end
+          tr6_q <= trd;
+          if (tr6_lk) tr7_q[9:7] <= {lru[trd[14:12]][2], lru[trd[14:12]][1], lru[trd[14:12]][0]};
+        end
+      end
+      // the lookup's results (made last cycle)
+      if (tlk_q) begin
+        tr7_q[4] <= tl_hit;
+        if (tl_hit) begin
+          tr7_q[31:12] <= tl_e[E_PPN +: 20];
+          tr7_q[11]    <= tl_e[E_PCD];
+          tr7_q[10]    <= tl_e[E_PWT];
+          tr7_q[3:2]   <= tl_way;
+          tr6_q[11:5]  <= {1'b1, tl_e[E_D], !tl_e[E_D], tl_e[E_U], !tl_e[E_U], tl_e[E_W], !tl_e[E_W]};
         end
       end
       // walker
       case (ws)
-        W_IDLE: if ((e_req || f_req) && !tr_we && !invlpg_v) begin
+        W_IDLE: if (w_acc) begin
           rq_f <= !e_req;
           rq_a <= e_req ? e_a : f_a;
           rq_wr <= e_req && e_wr;

@@ -62,8 +62,8 @@ class Enum:
 AMODE = Enum('a', '''
 NONE   no memory address
 EA     modrm / moffs / XLAT effective address, segment default / override
-EA2    EA + operand size (the selector of a far pointer; 0F 01: + 2); never the first uop of a
-       sequence (its displacement is registered from the instruction's fields)
+EA2    EA + operand size (the selector of a far pointer; 0F 01: + 2; x87 escapes: + 4); never the
+       first uop of a sequence (its displacement is registered from the instruction's fields)
 POP    SS:(E)SP, (E)SP += size
 POPN   SS:(E)SP, (E)SP += size + imm16 (RET n)
 SI     segment (DS / override):(E)SI, (E)SI += +-size
@@ -71,7 +71,7 @@ DI     ES:(E)DI, (E)DI += +-size (primary address: a load)
 VEC    IDTR base + imm8 * 4 (real-mode vector: offset)
 VEC2   IDTR base + imm8 * 4 + 2 (real-mode vector: segment)
 EAC    EA computed, no memory access (LEA)
-TA     offset = T0 (computed by an earlier uop), segment as for EA
+TA     offset = T0 (computed by an earlier uop) + aoff, segment as for EA
 TAS    offset = T0, segment SS, stack address size
 DSCR   system table: descriptor of the selector in the modrm r/m register: GDT or LDT (selector
        TI) base + (selector & FFF8) + aoff (0 / 4); linear, no segment limit check (the table
@@ -82,6 +82,10 @@ IDT    IDTR base + vector * 8 + aoff
 TSS    TR base + T0 + aoff
 LIN    linear address T0 + aoff
 TSSA   TR base + aoff (unscaled)
+EA3    EA + 8 (x87 80-bit operands: their last word); never among the first two uops of a sequence
+       (registered from EA2's displacement)
+TAH    offset = T0 + aoff, segment as for EA, aoff halved with a 16-bit operand size (x87: the
+       environment fields of FLDENV / FNSTENV / FRSTOR / FNSAVE, aoff from the 32-bit layout)
 ''')
 SEC = Enum('sec', '''
 NONE   no secondary (store) address
@@ -210,6 +214,25 @@ CINV    INVD / WBINVD: store buffer drained, both caches invalidated (tag sweep)
 TBIT    the debug trap bit T = B[0] (386 TSS byte 64h: a #DB trap after the task switch)
 RPROBE  a load uop that loads nothing: its address is limit / rights checked for a read (#SS /
         #GP), not translated, not read, no #AC
+FPQ     x87 (HAS_FPU): issue the instruction (opcode, modrm, the staged memory operand) to the FPU;
+        E waits for it to finish (synchronous).  A load (mrd) first puts MEM into staging dword
+        rfix[1:0]; rfix[2] on a load: an m16 / m32 integer (dwords 0 and 2 cleared, m16
+        sign-extended); on a store (wr): R = dword 0 of the FPU's store data, rfix[2] = the last
+        part (the store data is taken, E waits for the end).  No store if the FPU writes none
+        (an unmasked exception).  Undefined register forms: #UD.  rfix 3 without mrd / wr: the
+        environment / state forms, which stream items (FPS) after the issue: ends there
+FPLD    x87: MEM into staging dword rfix[1:0] (the first parts of a 64 / 80-bit operand)
+FPD     x87: R = dword rfix[1:0] of the FPU's store data (stored: wr); rfix[2]: the last part
+FPS     x87 item stream (FNSTENV / FNSAVE / FLDENV / FRSTOR, after an FPQ with rfix 3, which issues
+        and ends): a store (wr) waits for the FPU's next item, R = its dword rfix[1:0] (3: {FFFF,
+        bits 15:0}, a 16-bit item), rfix[2] acks it; a load (mrd) puts MEM into staging dword
+        rfix[1:0] (as FPQ) and hands the staged operand to the FPU as its next item
+FPP     x87: R = pointer item rfix[1:0] of FNSTENV / FNSAVE (0 FIP, 1 FCS / opcode, 2 FDP, 3 FDS;
+        real mode / V86: the linear pointers), stored at the operand size; rfix[2]: then the
+        pointers are cleared (FNSAVE)
+FPL     x87: pointer item rfix[1:0] (as FPP) from MEM (FLDENV / FRSTOR)
+RFT     no operation, then refetch at the next IP (the x87 freeze: inject entry FWZ, whose next IP is
+        the waiting instruction's own first byte)
 ''')
 SRC = Enum('sa / sb', '''
 ZERO   0
@@ -363,7 +386,7 @@ class U:
 
     A stage (address generation, tetrium_agu.sv)
       a       address mode (AMODE): the primary address; mrd = 1 loads the operand from it
-      aoff    byte offset added by the system-table modes (DSC*, IDT, TSS, TSSA, LIN)
+      aoff    byte offset added by the system-table modes (DSC*, IDT, TSS, TSSA, LIN) and TA / TAH
       sec     secondary (store) address (SEC)
       abr     branch resolved or predicted in A (ABR)
       repchk  REP prefix: the uop checks (E)CX (string instructions)

@@ -269,9 +269,120 @@ define(0xD4, [U(e='AAM', sa='ACC', sz='W16')])
 define(0xD5, [U(e='AAD', sa='ACC', sz='W16')])
 define(0xD6, [U(e='SALC', sz='B')])
 define(0xD7, [U(a='EA', mrd=1, e='PASSB', sb='MEM', d1='ACC', sz='B')])
-# ESC without a coprocessor: the modrm is decoded, nothing else happens (#NM if CR0.EM / TS)
+# ESC without a coprocessor: the modrm is decoded, nothing else happens (#NM if CR0.EM / TS);
+# with one (HAS_FPU) the decoder sends ESC here only while CR0.EM or TS is set (#NM)
 for op in range(0xD8, 0xE0):
     define(op, [U(e='ESC')])
+
+
+# x87 (HAS_FPU, CR0.EM = TS = 0): the decoder dispatches a memory form {op[2:0], reg} at
+# 0F (E0 + op[2:0] * 4 + reg / 2), mod3 = reg & 1 (0F E0-FF is undefined on the i486: a real one
+# reads the #UD entry 0F 3F), the register forms at 0F 38 (mod3 0) and FNSTSW AX (DF E0) at 0F 38
+# (mod3 1).  The CPU side only moves the operand by its size; the FPU decodes the instruction.
+# Stores never fault once the FPU has run: a one-part store is checked (and translated) before
+# FPQ issues, a longer one probes its first dword, then stores the higher parts first (each
+# checked before the FPQ in it issues).
+def fp_ld(sz, intg=False):            # m16 / m32 (intg: integer, staged in dword 1)
+    return [U(a='EA', mrd=1, e='FPQ', sb='MEM', sz=sz, rfix=5 if intg else 0)]
+
+
+def fp_ld64():
+    return [U(a='EA', mrd=1, e='FPLD', sb='MEM', sz='D32', rfix=0),
+            U(a='EA2', mrd=1, e='FPQ', sb='MEM', sz='D32', rfix=1)]
+
+
+def fp_ld80():
+    return [U(a='EA', mrd=1, e='FPLD', sb='MEM', sz='D32', rfix=0),
+            U(a='EA2', mrd=1, e='FPLD', sb='MEM', sz='D32', rfix=1),
+            U(a='EA3', mrd=1, e='FPQ', sb='MEM', sz='W16', rfix=2)]
+
+
+def fp_st(sz):                         # m16 / m32
+    return [U(a='EA', e='FPQ', sz=sz, wr='PRI', rfix=4)]
+
+
+def fp_st64():
+    return [U(a='EA', e='PROBE', sz='D32', wr='PRI'),
+            U(a='EA2', e='FPQ', sz='D32', wr='PRI', rfix=1),
+            U(a='EA', e='FPD', sz='D32', wr='PRI', rfix=4)]
+
+
+def fp_st80():
+    return [U(a='EA', e='PROBE', sz='D32', wr='PRI'),
+            U(a='EA3', e='FPQ', sz='W16', wr='PRI', rfix=2),
+            U(a='EA2', e='FPD', sz='D32', wr='PRI', rfix=1),
+            U(a='EA', e='FPD', sz='D32', wr='PRI', rfix=4)]
+
+
+# Environment / state (FLDENV / FNSTENV D9 /4 /6, FRSTOR / FNSAVE DD /4 /6): the EA uop checks the
+# segment limit for the whole layout (14 / 28, 94 / 108 bytes) and the first byte's page, a byte
+# access the last byte's page (86Box CHECK_* / PROBE_*_EA), all before the FPU runs; then FPQ (rfix 3)
+# issues and ends, and the items stream in the unit's order (FPS: TW CW SW, then ST(0)-ST(7) out;
+# SW CW (ST(0)-ST(7)) TW in), the pointers (FPP / FPL) from / to exec.  T0 = EA (TAH: the field's
+# 32-bit layout offset, halved for a 16-bit operand size), then EA + 14 / 28 for the registers (TA).
+def fp_regs():                         # T0 = the register area (EA + 14 / 28)
+    return [U(a='TAH', aoff=28, e='LEA', d1='T0', sz='D32')]
+
+
+def fp_stenv(save):
+    if save:
+        seq = [U(a='EA', e='PROBE', sz='B', wr='PRI'), U(a='EAC', e='LEA', d1='T0', sz='D32')] + fp_regs() + \
+              [U(a='TA', aoff=79, e='PROBE', sz='B', wr='PRI'), U(a='EAC', e='LEA', d1='T0', sz='D32')]
+    else:
+        seq = [U(a='EA', e='PROBE', sz='B', wr='PRI'), U(a='EAC', e='LEA', d1='T0', sz='D32'),
+               U(a='TAH', aoff=27, e='PROBE', sz='B', wr='PRI')]
+    seq += [U(e='FPQ', rfix=3)]
+    seq += [U(a='TAH', aoff=o, e='FPS', sz='Z', wr='PRI', rfix=7) for o in (8, 0, 4)]        # TW CW SW
+    seq += [U(a='TAH', aoff=12 + 4 * k, e='FPP', sz='Z', wr='PRI', rfix=k | (4 if save and k == 3 else 0))
+            for k in range(4)]
+    if save:
+        seq += fp_regs()
+        for i in range(8):
+            seq += [U(a='TA', aoff=10 * i, e='FPS', sz='D32', wr='PRI', rfix=0),
+                    U(a='TA', aoff=10 * i + 4, e='FPD', sz='D32', wr='PRI', rfix=1),
+                    U(a='TA', aoff=10 * i + 8, e='FPD', sz='W16', wr='PRI', rfix=6)]
+    return seq
+
+
+def fp_ldenv(rstor):
+    if rstor:
+        seq = [U(a='EA', mrd=1, e='PASSB', sb='MEM', sz='B'), U(a='EAC', e='LEA', d1='T0', sz='D32')] + fp_regs() + \
+              [U(a='TA', aoff=79, mrd=1, e='PASSB', sb='MEM', sz='B'), U(a='EAC', e='LEA', d1='T0', sz='D32')]
+    else:
+        seq = [U(a='EA', mrd=1, e='PASSB', sb='MEM', sz='B'), U(a='EAC', e='LEA', d1='T0', sz='D32'),
+               U(a='TAH', aoff=27, mrd=1, e='PASSB', sb='MEM', sz='B')]
+    seq += [U(e='FPQ', rfix=3)]
+    seq += [U(a='TAH', aoff=o, mrd=1, e='FPS', sb='MEM', sz='W16', rfix=0) for o in (4, 0)]   # SW CW
+    seq += [U(a='TAH', aoff=12 + 4 * k, mrd=1, e='FPL', sb='MEM', sz='Z', rfix=k) for k in range(4)]
+    if rstor:
+        seq += fp_regs()
+        for i in range(8):
+            seq += [U(a='TA', aoff=10 * i, mrd=1, e='FPLD', sb='MEM', sz='D32', rfix=0),
+                    U(a='TA', aoff=10 * i + 4, mrd=1, e='FPLD', sb='MEM', sz='D32', rfix=1),
+                    U(a='TA', aoff=10 * i + 8, mrd=1, e='FPS', sb='MEM', sz='W16', rfix=2)]
+        seq += [U(a='EAC', e='LEA', d1='T0', sz='D32')]
+    seq += [U(a='TAH', aoff=8, mrd=1, e='FPS', sb='MEM', sz='W16', rfix=0)]                  # TW
+    return seq
+
+
+FP_MEM = {   # (op[2:0], reg) -> sequence; missing: #UD
+    **{(0, r): fp_ld('D32') for r in range(8)},                        # D8 m32 arithmetic
+    (1, 0): fp_ld('D32'), (1, 2): fp_st('D32'), (1, 3): fp_st('D32'),  # FLD / FST / FSTP m32
+    (1, 4): fp_ldenv(False), (1, 5): fp_ld('W16'), (1, 6): fp_stenv(False), (1, 7): fp_st('W16'),   # FLDENV FLDCW FNSTENV FNSTCW
+    **{(2, r): fp_ld('D32', True) for r in range(8)},                  # DA m32int arithmetic
+    (3, 0): fp_ld('D32', True), (3, 2): fp_st('D32'), (3, 3): fp_st('D32'),   # FILD / FIST / FISTP m32
+    (3, 5): fp_ld80(), (3, 7): fp_st80(),                              # FLD / FSTP m80
+    **{(4, r): fp_ld64() for r in range(8)},                           # DC m64 arithmetic
+    (5, 0): fp_ld64(), (5, 2): fp_st64(), (5, 3): fp_st64(),           # FLD / FST / FSTP m64
+    (5, 4): fp_ldenv(True), (5, 6): fp_stenv(True), (5, 7): fp_st('W16'),   # FRSTOR FNSAVE FNSTSW
+    **{(6, r): fp_ld('W16', True) for r in range(8)},                  # DE m16int arithmetic
+    (7, 0): fp_ld('W16', True), (7, 2): fp_st('W16'), (7, 3): fp_st('W16'),   # FILD / FIST / FISTP m16
+    (7, 4): fp_ld80(), (7, 5): fp_ld64(), (7, 6): fp_st80(), (7, 7): fp_st64(),   # FBLD FILD m64 FBSTP FISTP m64
+}
+for _o in range(8):
+    for _r in (0, 2, 4, 6):
+        define(0xE0 + _o * 4 + _r // 2, FP_MEM.get((_o, _r), UD()), FP_MEM.get((_o, _r + 1), UD()), pg=1)
+define(0x38, [U(e='FPQ')], [U(e='FPQ', d1='ACC', sz='W16', rfix=4)], pg=1)
 define(0xE0, [U(abr='LOOPNZ', e='LOOPCC')])
 define(0xE1, [U(abr='LOOPZ', e='LOOPCC')])
 define(0xE2, [U(abr='LOOP', e='NOP')])
@@ -712,7 +823,9 @@ IRETO = ret_out('CSI', True)
 INJ = [('INT_RM', INT_SEQ), ('INT_PM', INT_PM), ('INTF', INT_FRAME), ('CALLG', CALLG), ('JMPG', JMPG),
        ('CALLGI', CALLGI), ('INTI', INTI), ('RETO', RETO), ('IRETO', IRETO), ('INTV', INTV), ('IRETV', IRETV),
        ('TASKG', TASKG), ('TASKI', TASKI), ('IRETT', IRETT), ('TSWS32', tsw_save(True)), ('TSWS16', tsw_save(False)),
-       ('TSWL32', tsw_load(True)), ('TSWL16', tsw_load(False)), ('TSWV86', tsw_load(True, True))]
+       ('TSWL32', tsw_load(True)), ('TSWL16', tsw_load(False)), ('TSWV86', tsw_load(True, True)),
+       ('FWZ', [U(e='RFT')])]   # x87 freeze (CR0.NE = 0, IGNNE# inactive): the waiting instruction, not
+                                # executed, ends here and is fetched again (interrupts in between)
 
 # (the REP-exhausted retire marker needs no ROM entry: A turns a killed REP iteration
 # into a RETIRE uop)

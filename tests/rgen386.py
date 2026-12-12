@@ -63,6 +63,9 @@ H_FAULT, H_TABLE, H_CTR, H_IRET = 0xF000, 0xF100, 0xF300, 0xFFF0
 FAULT_VECS = (0, 5, 6, 7, 12, 13)
 PG = '--pg' in sys.argv
 IRQ = '--irq' in sys.argv          # IF set at the start, CLI always followed by STI, POPF mostly with IF
+X87 = '--x87' in sys.argv          # x87 items and handlers (the FPU build), see Gen.x87(); IF kept set as --irq does
+IFON = IRQ or X87
+H_MF, H_I13, H_NM = 0xF310, 0xF318, 0xF330      # --x87: #MF, IRQ 13 (vector 75h), #NM handlers
 D32 = '--d32' in sys.argv          # (with --pm / --pg) a 32-bit code segment: see xform()
 RING = 3 if '--r3' in sys.argv else 2 if '--r2' in sys.argv else 1 if '--r1' in sys.argv else 0
 R3 = RING > 0                      # (with --pm / --pg) the program runs at an outer ring
@@ -180,6 +183,8 @@ class Gen:
         # CR0.NW set by this program?  (then no locked RMW to memory: an i486 locked read
         # skips the cache, which holds stores that memory does not; 86Box has no cache)
         self.nw = random.Random(seed * 7919 + 1).random() < 0.5
+        # --x87: what IRQ 13's handler does: FNCLEX / OUT F0h (IGNNE#) / both
+        self.i13 = random.Random(seed * 31 + 7).randrange(3)
         self.items = []        # ('b', bytes) | ('br', opcode bytes, displacement size)
                                # | ('abs', prefix bytes, suffix bytes)  16-bit absolute target between them
 
@@ -346,7 +351,7 @@ class Gen:
         elif k < 0.58:    # one-byte
             op = r.choice([0x27, 0x2F, 0x37, 0x3F, 0x9E, 0x9F, 0xD6, 0xF5, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD,
                            0x90, 0x9B, 0x98, 0x99, 0x98, 0x99] + [0x90 + x for x in (1, 2, 3, 5, 6, 7)])
-            if IRQ and op == 0xFA:
+            if IFON and op == 0xFA:
                 self.emit([0xFA, 0xFB])                     # cli ; sti  (STI holds INTR off for one instruction)
             else:
                 self.ins([op], a66=(op >= 0x91 and op <= 0x99))
@@ -505,6 +510,8 @@ class Gen:
     # ------------------------------------------------------------ everything
     def one(self):
         r = self.r
+        if X87 and r.random() < 0.12:
+            return self.x87()
         k = r.random()
         if k < 0.70:
             self.simple()
@@ -537,7 +544,7 @@ class Gen:
                 self.ins([op], imm={0x68: 'z', 0x6A: 'b', 0x9C: None}[op])
             elif c == 8:  # push imm ; popf   (TF clear)
                 fl = r.randrange(65536) & ~0x0100
-                if IRQ and r.random() < 0.8:
+                if IFON and (X87 or r.random() < 0.8):     # (--x87: always, a NE = 0 freeze needs IRQ 13)
                     fl |= 0x0200
                 if r.random() < 0.3:
                     self.emit([0x66, 0x68] + list(struct.pack('<I', fl | (r.randrange(4) << 16))) + [0x66, 0x9D])
@@ -600,6 +607,153 @@ class Gen:
                 self.emit([0xCD, v])
             else:
                 self.emit([0xCE])
+
+    # ------------------------------------------------------------ x87 (--x87)
+    def fval(self, fmt):
+        """operand bytes with a chosen value: 's' / 'l' / 't' real m32 / m64 / m80, 'w' / 'd' / 'q'
+        integer m16 / m32 / m64, 'b' packed BCD m80"""
+        r = self.r
+        if fmt in 'wdq':
+            n = {'w': 2, 'd': 4, 'q': 8}[fmt] * 8
+            c = r.randrange(6)
+            v = (r.choice([0, 1, -1, 2, 10, -10]) if c == 0 else -(1 << (n - 1)) if c == 1 else
+                 (1 << (n - 1)) - 1 if c == 2 else r.randrange(-1000, 1000) if c == 3 else
+                 r.randrange(-(1 << (n - 1)), 1 << (n - 1)))
+            return list((v & ((1 << n) - 1)).to_bytes(n // 8, 'little'))
+        if fmt == 'b':      # (valid digits; an invalid one is undefined on the 486)
+            nd = r.choice([0, 1, 2, 5, 9, 17, 18, 18])
+            d = [r.randrange(10) if i < nd else 0 for i in range(18)]
+            v = sum(x << (4 * i) for i, x in enumerate(d)) | (r.randrange(2) << 79)
+            return list(v.to_bytes(10, 'little'))
+        E, M = {'s': (8, 23), 'l': (11, 52), 't': (15, 63)}[fmt]
+        bias, emax = (1 << (E - 1)) - 1, (1 << E) - 1
+        j = (1 << 63) if fmt == 't' else 0           # (m80: the explicit integer bit)
+        frac = r.randrange(1 << M) if r.random() < 0.7 else r.randrange(256) << (M - 8)
+        c = r.randrange(17)
+        if c < 6:
+            e, f = bias + r.randrange(-40, 40), j | frac
+        elif c < 8:     # anywhere, mostly at the ends of the range
+            e = r.choice([1, 2, emax - 1, emax - 2, r.randrange(1, emax)])
+            f = j | frac
+        elif c == 8:    # at the m32 / m64 range ends (overflow / underflow when rounded to them)
+            e = bias + r.choice([127, 128, -126, -127, -149, -150, 1023, 1024, -1022, -1023, -1074, -1075])
+            e = min(max(e, 1), emax - 1)
+            f = j | frac
+        elif c == 9:
+            e, f = 0, 0
+        elif c == 10:   # denormal (m80: J clear, else a pseudo-denormal)
+            e, f = 0, (frac or 1) | (j if r.random() < 0.2 else 0)
+        elif c == 11:
+            e, f = emax, j
+        elif c == 12:   # QNaN
+            e, f = emax, j | (1 << (M - 1)) | (frac >> 1)
+        elif c == 13:   # SNaN
+            e, f = emax, j | ((frac >> 1) or 1)
+        elif c == 14:   # m80 unsupported: unnormal, pseudo-infinity / NaN (else any bits)
+            if fmt == 't':
+                e, f = r.choice([emax, r.randrange(1, emax)]), frac
+            else:
+                e, f = r.randrange(emax + 1), frac
+        elif c == 15:   # small exact values
+            v = r.choice([1, 2, 3, 5, 10, 100])
+            e, f = bias + v.bit_length() - 1, (j | (v << (M + 1 - v.bit_length()))) & ((1 << (M + (1 if j else 0))) - 1) | j
+        else:
+            return [r.randrange(256) for _ in range({'s': 4, 'l': 8, 't': 10}[fmt])]
+        v = (r.randrange(2) << (E + M + (1 if j else 0))) | (e << (M + (1 if j else 0))) | f
+        return list(v.to_bytes({'s': 4, 'l': 8, 't': 10}[fmt], 'little'))
+
+    def x87cw(self):
+        """a control word: exception masks all / none / some, random PC / RC"""
+        r = self.r
+        if r.random() < 0.08:
+            return r.randrange(65536)
+        c = r.randrange(4)
+        m = 0x3F if c == 0 else 0 if c == 1 else r.randrange(64) if c == 2 else 0x3F & ~(1 << r.randrange(6))
+        return m | 0x40 | (r.choice([0, 2, 3, 3]) << 8) | (r.randrange(4) << 10)
+
+    def wr(self, sp, a, v):
+        """MOVs that write the bytes v at sp:[a]"""
+        b, i = [], 0
+        while i < len(v):
+            if len(v) - i >= 4:
+                b += sp + [0x66, 0xC7, 0x06] + list(struct.pack('<H', a + i)) + v[i:i + 4]
+                i += 4
+            elif len(v) - i >= 2:
+                b += sp + [0xC7, 0x06] + list(struct.pack('<H', a + i)) + v[i:i + 2]
+                i += 2
+            else:
+                b += sp + [0xC6, 0x06] + list(struct.pack('<H', a + i)) + v[i:i + 1]
+                i += 1
+        return b
+
+    def x87op(self, sp, a):
+        """one x87 instruction at sp:[a] (with the operand it loads written first)"""
+        r = self.r
+        m = lambda reg: [(reg << 3) | 6] + list(struct.pack('<H', a))
+        w = [0x9B] if r.random() < 0.3 else []      # (the waiting form of a no-wait one)
+        o = [0x66] if r.random() < 0.4 else []      # (env / save: the 32-bit format)
+        c = r.randrange(24)
+        if c < 5:       # loads
+            k = r.choice('slttwdqb')
+            op, reg = {'s': (0xD9, 0), 'l': (0xDD, 0), 't': (0xDB, 5), 'w': (0xDF, 0), 'd': (0xDB, 0),
+                       'q': (0xDF, 5), 'b': (0xDF, 4)}[k]
+            return self.wr(sp, a, self.fval(k)) + sp + [op] + m(reg)
+        if c < 9:       # arithmetic / compare with a memory operand
+            k = r.choice('slwd')
+            return self.wr(sp, a, self.fval(k)) + sp + [{'s': 0xD8, 'l': 0xDC, 'w': 0xDE, 'd': 0xDA}[k]] + \
+                m(r.randrange(8))
+        if c < 14:      # register forms (mostly defined ones)
+            op = r.choice([0xD8, 0xD8, 0xDC, 0xDC, 0xDE, 0xDE, 0xD9, 0xD9, 0xD9, 0xDD, 0xDA, 0xDB, 0xDF])
+            mr = 0xC0 | r.randrange(64)
+            if op == 0xDA and r.random() < 0.7:
+                mr = 0xE9
+            elif op == 0xDB and r.random() < 0.7:
+                mr = 0xE0 | r.randrange(5)
+            elif op == 0xDF and r.random() < 0.5:
+                mr = 0xE0
+            return [op, mr]
+        if c < 18:      # stores
+            op, reg = r.choice([(0xD9, 2), (0xD9, 3), (0xDD, 2), (0xDD, 3), (0xDB, 7), (0xDF, 2), (0xDF, 3),
+                                (0xDB, 2), (0xDB, 3), (0xDF, 7), (0xDF, 6)])
+            return sp + [op] + m(reg)
+        if c == 18:     # status / control word
+            return w + r.choice([[0xDF, 0xE0], sp + [0xDD] + m(7), sp + [0xD9] + m(7)])
+        if c == 19:     # FLDCW
+            return self.wr(sp, a, list(struct.pack('<H', self.x87cw()))) + sp + [0xD9] + m(5)
+        if c == 20:     # FNINIT / FNCLEX
+            return w + [0xDB, r.choice([0xE2, 0xE3])]
+        if c == 21:     # FNSTENV / FNSAVE, a new CW / SW (in the image) maybe, FLDENV / FRSTOR
+            sv = r.random() < 0.4
+            b = w + o + sp + [0xDD if sv else 0xD9] + m(6)
+            if r.random() < 0.5:
+                b += self.wr(sp, a, list(struct.pack('<H', self.x87cw())))
+            if r.random() < 0.3:
+                b += self.wr(sp, a + (4 if o else 2), list(struct.pack('<H', r.randrange(65536))))
+            return b + o + sp + [0xDD if sv else 0xD9] + m(4)
+        if c == 22:     # FLDENV / FRSTOR from what is there
+            return o + sp + [r.choice([0xD9, 0xDD])] + m(4)
+        return [0x9B]   # WAIT
+
+    def x87(self):
+        """an x87 item: (FNINIT / FLDCW) 1-4 instructions at one or two addresses (FNSTSW AX / WAIT),
+        sometimes CR0.NE flipped (ring 0)"""
+        r = self.r
+        sp = [r.choice([0x26, 0x3E, 0x64, 0x65])] if r.random() < 0.3 else []
+        a = r.randrange(0xFF00)
+        b = []
+        if r.random() < 0.15:
+            b += r.choice([[0xDB, 0xE3], [0x9B, 0xDB, 0xE3]])
+            if r.random() < 0.7:
+                b += self.wr(sp, a, list(struct.pack('<H', self.x87cw()))) + sp + [0xD9, 0x2E] + list(struct.pack('<H', a))
+        for _ in range(r.randrange(1, 5)):
+            if r.random() < 0.3:
+                a = r.randrange(0xFF00)
+            b += self.x87op(sp, a)
+        if r.random() < 0.2:
+            b += r.choice([[0x9B], [0xDF, 0xE0]])
+        if r.random() < 0.06 and not R3 and not V86:      # mov eax, cr0 ; xor eax, 20h (NE) ; mov cr0, eax
+            b += [0x0F, 0x20, 0xC0, 0x66, 0x35, 0x20, 0, 0, 0, 0x0F, 0x22, 0xC0]
+        self.emit(b)
 
     def callret(self, far, os32):
         r = self.r
@@ -688,6 +842,14 @@ class Gen:
         for i in range(256):
             code[H_TABLE + 2 * i:H_TABLE + 2 * i + 2] = struct.pack('<H', r.choice(starts))
         code[H_CTR:H_CTR + 2] = b'\0\0'
+        if X87:     # #MF: FNCLEX, restart;  IRQ 13: FNCLEX / OUT F0h (IGNNE#) / both;  #NM: CR0.EM / TS cleared, restart
+            ir = [0x66, 0xCF] if V86 else [0xCF]
+            code[H_MF:H_MF + 2 + len(ir)] = bytes([0xDB, 0xE2] + ir)
+            i13 = [[0xDB, 0xE2], [0x50, 0xB0, 0x00, 0xE6, 0xF0, 0x58],
+                   [0x50, 0xB0, 0x00, 0xE6, 0xF0, 0x58, 0xDB, 0xE2]][self.i13] + ir
+            code[H_I13:H_I13 + len(i13)] = bytes(i13)
+            nm = [0x66, 0x50, 0x0F, 0x20, 0xC0, 0x66, 0x83, 0xE0, 0xF3, 0x0F, 0x22, 0xC0, 0x66, 0x58] + ir
+            code[H_NM:H_NM + len(nm)] = bytes(nm)
         code[H_IRET] = 0xCF
         if V86:
             code[H_IRET:H_IRET + 2] = bytes([0x66, 0xCF])
@@ -703,7 +865,7 @@ class Gen:
             else:
                 pro += bytes([0x0F, 0x20, 0xC0, 0x0C, 0x01])
             if V86:     # TR, then V86 by IRETD: GS FS DS ES SS ESP, EFLAGS (VM, random IOPL), CS, EIP (EAX not kept)
-                fl = 0x20002 | (0x0200 if IRQ else 0) | (r.randrange(2) << 10) | (r.choice([0, 3]) << 12)
+                fl = 0x20002 | (0x0200 if IFON else 0) | (r.randrange(2) << 10) | (r.choice([0, 3]) << 12)
                 pro = bytes([0xFA]) + pro[4:]
                 pro += bytes([0x0F, 0x22, 0xC0, 0xB8, 0x68, 0x00, 0x0F, 0x00, 0xD8, 0x66, 0x0F, 0xB7, 0xC4])
                 for sg in (GS, FS, DS, ES, SS):
@@ -711,7 +873,7 @@ class Gen:
                 pro += bytes([0x66, 0x50, 0x66, 0x68]) + struct.pack('<I', fl) + bytes([0x66, 0x68]) + \
                        struct.pack('<I', CS) + bytes([0x66, 0x6A, 0x00, 0x66, 0xCF])
             elif R3:    # TR, then the ring by IRET: SS 700r, SP, flags (random IOPL), CS 100r, IP 0 (EAX not kept)
-                fl = 0x0002 | (0x0200 if IRQ else 0) | (r.randrange(2) << 10) | (r.choice([0, 3]) << 12)
+                fl = 0x0002 | (0x0200 if IFON else 0) | (r.randrange(2) << 10) | (r.choice([0, 3]) << 12)
                 pro = bytes([0xFA]) + pro[4:]       # (cli; no PUSHF / PUSH EAX: the frame is built below)
                 pro += bytes([0x0F, 0x22, 0xC0, 0xB8, 0x68, 0x00, 0x0F, 0x00, 0xD8, 0x89, 0xE0,
                               0x68]) + struct.pack('<H', SS) + bytes([0x50, 0x68]) + struct.pack('<H', fl) + \
@@ -757,10 +919,12 @@ def main():
         ivt = [H_EC1 if v in (10, 11, 12, 13, 17) else H_EC2 if v == 14 else ivt[v] for v in range(256)]
     if PG:
         ivt[14] = H_PF
+    if X87:
+        ivt[7], ivt[16], ivt[0x75] = H_NM, H_MF, H_I13
     with open(out, 'wb') as f:
         kind = b'V' if V86 else (b'WQY' if D32 else b'UPX')[3 - RING:4 - RING] if R3 else b'D' if D32 else b'3'
         f.write(((b'RPG' if PG else b'RPM') + kind if PM else b'R386') + struct.pack('<II', seed, nret) + struct.pack('<8I', *gpr) +
-                struct.pack('<6H', *seg) + struct.pack('<II', H_PRO if PM else 0, 0x0002 | (r.randrange(2) << 10) | (0x0200 if IRQ else 0)) +
+                struct.pack('<6H', *seg) + struct.pack('<II', H_PRO if PM else 0, 0x0002 | (r.randrange(2) << 10) | (0x0200 if IFON else 0)) +
                 struct.pack('<256H', *ivt) + code)
 
 

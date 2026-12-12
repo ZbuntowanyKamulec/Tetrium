@@ -193,7 +193,7 @@ index 837ba3b2b..401a3e627 100644
  cpu_386_check_instruction_fault(void)
  {
 diff --git a/src/cpu/386_common.h b/src/cpu/386_common.h
-index 8fa102645..135d10913 100644
+index 8fa102645..f34a11e6e 100644
 --- a/src/cpu/386_common.h
 +++ b/src/cpu/386_common.h
 @@ -106,7 +106,7 @@
@@ -222,16 +222,62 @@ index 8fa102645..135d10913 100644
          SEG_LIMIT_FAULT(chseg);                                                       \
          return 1;                                                                     \
      }                                                                                 \
-@@ -240,7 +243,7 @@
+@@ -225,8 +228,26 @@
+    (FLDENV, FRSTOR, FXRSTOR) changes any of it: a page fault part way through
+    leaves the FPU as it was. "A program-state change does not normally
+    accompany a page-fault exception" (SDM 1999 vol. 3, 5.12). */
++/* 86Box-486: #AC(0) of an x87 memory operand by the i486 table (PRM 9.8.17): m16 2, m32 4, m64 and
++   m80 (BCD too) 8, the FLDENV / FNSTENV / FRSTOR / FNSAVE image 2 or 4 by the operand size (from its
++   extent n: 14 / 94 or 28 / 108).  Checked once, after the segment checks, before the operand is
++   probed or accessed (and before the FPU runs: a store that an unmasked exception suppresses still
++   faults); its parts and fields are not checked on their own. */
++#define X87_AC_ALIGN(n) ((((n) == 2) || ((n) == 14) || ((n) == 94)) ? 2 : (((n) == 4) || ((n) == 28) || ((n) == 108)) ? 4 : 8)
++#define X87_AC_MIS(n)   (((easeg + cpu_state.eaaddr) & (X87_AC_ALIGN(n) - 1)) && (cr0 & 0x40000) && \
++                         (cpu_state.eflags & AC_FLAG) && (CPL == 3) && is486)
++#define X87_AC_EA(n)                                                   \
++    do {                                                               \
++        if (X87_AC_MIS(n)) {                                           \
++            cpu_state.abrt = 0x11;                                     \
++            abrt_error     = 0;                                        \
++            return 1;                                                  \
++        }                                                              \
++    } while (0)
++
+ #define PROBE_READ_EA(n)                                               \
+     do {                                                               \
++        X87_AC_EA(n);                                                  \
+         if (cr0 & 0x80000000) {                                        \
+             const uint32_t probe_lo_ = easeg + cpu_state.eaaddr;       \
+             const uint32_t probe_hi_ = probe_lo_ + (n) - 1;            \
+@@ -239,8 +260,26 @@
+         }                                                              \
      } while (0)
  
++/* The same for an 80-bit x87 store (FSTP m80, FBSTP), written as a qword and a word: both
++   ends checked writable first, so a fault leaves memory unchanged and CR2 is the operand's
++   last byte on its second page, as for the 80-bit loads (PROBE_READ_EA(10)). */
++#define PROBE_WRITE_EA(n)                                              \
++    do {                                                               \
++        X87_AC_EA(n);                                                  \
++        if (cr0 & 0x80000000) {                                        \
++            const uint32_t probe_lo_ = easeg + cpu_state.eaaddr;       \
++            const uint32_t probe_hi_ = probe_lo_ + (n) - 1;            \
++                                                                       \
++            mmutranslatereal(probe_lo_, 1);                            \
++            if (!cpu_state.abrt && ((probe_lo_ ^ probe_hi_) & ~0xfff)) \
++                mmutranslatereal(probe_hi_, 1);                        \
++            if (cpu_state.abrt)                                        \
++                return 1;                                              \
++        }                                                              \
++    } while (0)
++
  #define CHECK_READ_REP(chseg, low, high)                                         \
 -    if ((low < (chseg)->limit_low) || (high > (chseg)->limit_high)) {            \
 +    if ((low < (chseg)->limit_low) || (high > (chseg)->limit_high) || (low > (chseg)->limit_high) || ((uint32_t) (high) < (uint32_t) (low))) {            \
          SEG_LIMIT_FAULT(chseg);                                                  \
          break;                                                                   \
      }                                                                            \
-@@ -257,7 +260,7 @@
+@@ -257,7 +296,7 @@
          x86gpf("Segment can't write", 0);                             \
          return 1;                                                     \
      }                                                                 \
@@ -240,7 +286,7 @@ index 8fa102645..135d10913 100644
          SEG_LIMIT_FAULT(chseg);                                       \
          return 1;                                                     \
      }                                                                 \
-@@ -282,7 +285,7 @@
+@@ -282,7 +321,7 @@
          x86gpf("Segment can't write", 0);                                                                                             \
          return 1;                                                                                                                     \
      }                                                                                                                                 \
@@ -249,7 +295,7 @@ index 8fa102645..135d10913 100644
          SEG_LIMIT_FAULT(chseg);                                                                                                       \
          return 1;                                                                                                                     \
      }                                                                                                                                 \
-@@ -299,7 +302,7 @@
+@@ -299,7 +338,7 @@
          x86gpf("Segment can't write (REP)", 0);                       \
          break;                                                        \
      }                                                                 \
@@ -258,7 +304,7 @@ index 8fa102645..135d10913 100644
          SEG_LIMIT_FAULT(chseg);                                       \
          break;                                                        \
      }                                                                 \
-@@ -317,12 +320,21 @@
+@@ -317,12 +356,21 @@
          return 1;                                     \
      }
  
@@ -280,7 +326,7 @@ index 8fa102645..135d10913 100644
      read_type = 1;
      ret = readmembl_2386(a);
      read_type = 4;
-@@ -335,6 +347,8 @@ static __inline uint16_t
+@@ -335,6 +383,8 @@ static __inline uint16_t
  fastreadw(uint32_t a)
  {
      uint16_t ret;
@@ -289,7 +335,7 @@ index 8fa102645..135d10913 100644
      read_type = 1;
      ret = readmemwl_2386(a);
      read_type = 4;
-@@ -347,6 +361,8 @@ static __inline uint32_t
+@@ -347,6 +397,8 @@ static __inline uint32_t
  fastreadl(uint32_t a)
  {
      uint32_t ret;
@@ -298,7 +344,7 @@ index 8fa102645..135d10913 100644
      read_type = 1;
      ret = readmemll_2386(a);
      read_type = 4;
-@@ -360,6 +376,9 @@ fastreadb(uint32_t a)
+@@ -360,6 +412,9 @@ fastreadb(uint32_t a)
  {
      uint8_t *t;
  
@@ -308,7 +354,7 @@ index 8fa102645..135d10913 100644
      if ((a >> 12) == pccache)
          return *((uint8_t *) (((uintptr_t) &pccache2[a] & 0x00000000ffffffffULL) | ((uintptr_t) &pccache2[0] & 0xffffffff00000000ULL)));
  
-@@ -379,7 +398,7 @@ fastreadw(uint32_t a)
+@@ -379,7 +434,7 @@ fastreadw(uint32_t a)
  {
      uint8_t *t;
      uint16_t val;
@@ -317,7 +363,7 @@ index 8fa102645..135d10913 100644
          val = fastreadb(a);
          val |= (fastreadb(a + 1) << 8);
          return val;
-@@ -404,7 +423,7 @@ fastreadl(uint32_t a)
+@@ -404,7 +459,7 @@ fastreadl(uint32_t a)
  {
      uint8_t *t;
      uint32_t val;
@@ -326,7 +372,7 @@ index 8fa102645..135d10913 100644
          if ((a >> 12) != pccache) {
              t = getpccache(a);
              if (cpu_state.abrt)
-@@ -452,7 +471,7 @@ fastreadw_fetch(uint32_t a)
+@@ -452,7 +507,7 @@ fastreadw_fetch(uint32_t a)
      uint16_t ret;
  
      cpu_old_paging = (cpu_flush_pending == 2);
@@ -335,7 +381,7 @@ index 8fa102645..135d10913 100644
          ret = fastreadb(a);
          if (!cpu_state.abrt && (opcode_length[ret & 0xff] > 1))
              ret |= ((uint16_t) fastreadb(a + 1) << 8);
-@@ -495,7 +514,7 @@ fastreadw_fetch(uint32_t a)
+@@ -495,7 +550,7 @@ fastreadw_fetch(uint32_t a)
  {
      uint8_t *t;
      uint16_t val;
@@ -344,7 +390,7 @@ index 8fa102645..135d10913 100644
          val = fastreadb(a);
          if (opcode_length[val & 0xff] > 1)
              val |= (fastreadb(a + 1) << 8);
-@@ -521,7 +540,7 @@ fastreadl_fetch(uint32_t a)
+@@ -521,7 +576,7 @@ fastreadl_fetch(uint32_t a)
  {
      uint8_t *t;
      uint32_t val;
@@ -353,7 +399,31 @@ index 8fa102645..135d10913 100644
          if ((a >> 12) != pccache) {
              t = getpccache(a);
              if (cpu_state.abrt)
-@@ -971,3 +990,32 @@ x86_lock_legal(int is_0f, uint8_t opcode, uint8_t modrm)
+@@ -639,6 +694,11 @@ geteaq(void)
+ {
+     if (ea_outside_limit(8))
+         return 0;
++    if (X87_AC_MIS(8)) { /* 86Box-486: an x87 m64 operand, 8 (X87_AC_EA) */
++        cpu_state.abrt = 0x11;
++        abrt_error     = 0;
++        return 0;
++    }
+     return readmemq(easeg, cpu_state.eaaddr);
+ }
+ 
+@@ -774,6 +834,11 @@ geteaq(void)
+ {
+     if (ea_outside_limit(8))
+         return 0;
++    if (X87_AC_MIS(8)) { /* 86Box-486: an x87 m64 operand, 8 (X87_AC_EA) */
++        cpu_state.abrt = 0x11;
++        abrt_error     = 0;
++        return 0;
++    }
+     return readmemq(easeg, cpu_state.eaaddr);
+ }
+ 
+@@ -971,3 +1036,32 @@ x86_lock_legal(int is_0f, uint8_t opcode, uint8_t modrm)
  extern int rf_flag_no_clear;
  
  int cpu_386_check_instruction_fault(void);
@@ -518,10 +588,10 @@ index 3bd3a3877..adc1f0973 100644
          if (readlookup2[addr >> 12] != (uintptr_t) LOOKUP_INV)
              eal_r = (uint32_t *) (readlookup2[addr >> 12] + addr);
 diff --git a/src/cpu/cpu.c b/src/cpu/cpu.c
-index d713bd05a..3ebf13db2 100644
+index d713bd05a..97225b16f 100644
 --- a/src/cpu/cpu.c
 +++ b/src/cpu/cpu.c
-@@ -2283,6 +2283,21 @@ void
+@@ -2283,6 +2283,36 @@ void
  cpu_CPUID(void)
  {
      switch (cpu_s->cpu_type) {
@@ -540,10 +610,25 @@ index d713bd05a..3ebf13db2 100644
 +                EAX = EBX = ECX = EDX = 0;
 +            break;
 +
++        case CPU_i486DX:
++            /* the same for the i486DX model (TetriumDX lockstep): the FPU flag only */
++            if (!EAX) {
++                EAX = 0x00000001;
++                EBX = 0x756e6547; /* GenuineIntel */
++                EDX = 0x49656e69;
++                ECX = 0x6c65746e;
++            } else if (EAX == 1) {
++                EAX = CPUID;
++                EBX = ECX = 0;
++                EDX       = CPUID_FPU;
++            } else
++                EAX = EBX = ECX = EDX = 0;
++            break;
++
          case CPU_i486SX_SLENH:
              if (!EAX) {
                  EAX = 0x00000001;
-@@ -5313,6 +5328,48 @@ cpu_tr_read(int reg)
+@@ -5313,6 +5343,48 @@ cpu_tr_read(int reg)
      return _tr[reg];
  }
  
@@ -592,7 +677,7 @@ index d713bd05a..3ebf13db2 100644
  void
  cpu_tr_write(int reg, uint32_t val)
  {
-@@ -5329,6 +5386,35 @@ cpu_tr_write(int reg, uint32_t val)
+@@ -5329,6 +5401,35 @@ cpu_tr_write(int reg, uint32_t val)
              break;
  
  
@@ -652,6 +737,220 @@ index 94aedcfb3..542a73734 100644
  extern void cpu_close(void);
  extern void cpu_set_isa_speed(int speed);
  extern void cpu_set_pci_speed(int speed);
+diff --git a/src/cpu/softfloat3e/extF80_roundToInt.cc b/src/cpu/softfloat3e/extF80_roundToInt.cc
+index f71cdfc50..15bae49d0 100644
+--- a/src/cpu/softfloat3e/extF80_roundToInt.cc
++++ b/src/cpu/softfloat3e/extF80_roundToInt.cc
+@@ -72,7 +72,7 @@ extFloat80_t
+     *------------------------------------------------------------------------*/
+     if (exp <= 0x3FFE) {
+         if (! exp) {
+-            if ((sigA<<1) == 0) return a;
++            if (sigA == 0) return a;    /* (a pseudo-denormal with only the integer bit is no zero: DE, rounded, as a 387 / 487) */
+             softfloat_raiseFlags(status, softfloat_flag_denormal);
+         }
+         if (exact) softfloat_raiseFlags(status, softfloat_flag_inexact);
+diff --git a/src/cpu/softfloat3e/fpatan.cc b/src/cpu/softfloat3e/fpatan.cc
+index 129f9d71d..896a9a322 100644
+--- a/src/cpu/softfloat3e/fpatan.cc
++++ b/src/cpu/softfloat3e/fpatan.cc
+@@ -44,6 +44,8 @@ static const floatx80 floatx80_pi  =
+ 
+ static const float128_t float128_pi2 =
+         packFloat128(BX_CONST64(0x3fff921fb54442d1), BX_CONST64(0x8469898CC5170416));
++static const float128_t float128_pi =
++        packFloat128(BX_CONST64(0x4000921fb54442d1), BX_CONST64(0x8469898CC5170416));
+ static const float128_t float128_pi4 =
+         packFloat128(BX_CONST64(0x3ffe921fb54442d1), BX_CONST64(0x8469898CC5170416));
+ static const float128_t float128_pi6 =
+@@ -167,7 +169,6 @@ floatx80 fpatan(floatx80 a, floatx80 b, softfloat_status_t &status)
+     int32_t bExp = extF80_exp(b);
+     int bSign = extF80_sign(b);
+ 
+-    int zSign = aSign ^ bSign;
+ 
+     if (bExp == 0x7FFF)
+     {
+@@ -247,6 +248,7 @@ return_PI_or_ZERO:
+     float128_t x;
+     int swap = 0, add_pi6 = 0, add_pi4 = 0;
+ 
++    const int fl0 = status.softfloat_exceptionFlags;
+     if (aExp > bExp || (aExp == bExp && aSig > bSig))
+     {
+         x = f128_div(b128, a128, &status);
+@@ -258,8 +260,16 @@ return_PI_or_ZERO:
+ 
+     int32_t xExp = expF128UI64(x.v64);
+ 
+-    if (xExp <= FLOATX80_EXP_BIAS-40)
++    if (xExp <= FLOATX80_EXP_BIAS-40) {
++        /* 86Box-486: pi/2 - x, pi - x are not tiny: the float128 quotient's own underflow / denormal flags
++           are not the result's (all the denormal operands raised DE above) */
++        status.softfloat_exceptionFlags = (status.softfloat_exceptionFlags & ~(softfloat_flag_underflow | softfloat_flag_denormal)) | fl0;
++        /* 86Box-486: the result is b / a itself: one extended rounding (a float128 quotient below 2^-16382 is
++           a float128 subnormal: f128_to_extF80 raised DE and lost bits) */
++        if (!swap && !aSign)
++            return extF80_div(b, a, &status);
+         goto approximation_completed;
++    }
+ 
+     if (x.v64 >= BX_CONST64(0x3ffe800000000000))        // 3/4 < x < 1
+     {
+@@ -293,12 +303,9 @@ return_PI_or_ZERO:
+ 
+ approximation_completed:
+     if (swap) x = f128_sub(float128_pi2, x, &status);
+-    floatx80 result = f128_to_extF80(x, &status);
+-    if (zSign) floatx80_chs(result);
+-    int rSign = extF80_sign(result);
+-    if (!bSign && rSign)
+-        return extF80_add(result, floatx80_pi, &status);
+-    if (bSign && !rSign)
+-        return extF80_sub(result, floatx80_pi, &status);
+-    return result;
++    /* 86Box-486: pi - x for x < 0 in float128 and one rounding of the signed result (was: rounded, negated,
++       then +- the 80-bit pi with a second rounding) */
++    if (aSign) x = f128_sub(float128_pi, x, &status);
++    if (bSign) x.v64 ^= UINT64_C(0x8000000000000000);
++    return f128_to_extF80(x, &status);
+ }
+diff --git a/src/cpu/softfloat3e/fsincos.cc b/src/cpu/softfloat3e/fsincos.cc
+index 1a2a018de..c735a2eaa 100644
+--- a/src/cpu/softfloat3e/fsincos.cc
++++ b/src/cpu/softfloat3e/fsincos.cc
+@@ -41,18 +41,23 @@ static const floatx80 floatx80_one = packFloatx80(0, 0x3fff, BX_CONST64(0x800000
+    M_PI approximation */
+ static uint64_t argument_reduction_kernel(uint64_t aSig0, int Exp, uint64_t *zSig0, uint64_t *zSig1)
+ {
+-    uint64_t term0, term1, term2;
+-    uint64_t aSig1 = 0;
+-
+-    shortShift128Left(aSig1, aSig0, Exp, &aSig1, &aSig0);
+-    uint64_t q = estimateDiv128To64(aSig1, aSig0, FLOAT_PI_HI);
+-    mul128By64To192(FLOAT_PI_HI, FLOAT_PI_LO, q, &term0, &term1, &term2);
+-    sub128(aSig1, aSig0, term0, term1, zSig1, zSig0);
+-    while ((int64_t)(*zSig1) < 0) {
+-        --q;
+-        add192(*zSig1, *zSig0, term2, 0, FLOAT_PI_HI, FLOAT_PI_LO, zSig1, zSig0, &term2);
++    /* 86Box-486: the exact remainder of aSig0 * 2^Exp by pi/2 = FLOAT_PI_HI:FLOAT_PI_LO (the 66 bits the
++       x87 reduces by; the original kept the product's third word as the remainder's low word) */
++    const unsigned __int128 p = ((unsigned __int128) FLOAT_PI_HI << 64) | FLOAT_PI_LO;
++    unsigned __int128 r = 0;
++    uint64_t q = 0;
++    for (int i = 63 + Exp + 64; i >= 0; i--) {
++        const int bit = i >= Exp + 64 ? (int) ((aSig0 >> (i - Exp - 64)) & 1) : 0;
++        const int carry = (int) (r >> 127);
++        r = (r << 1) | (unsigned __int128) bit;
++        q <<= 1;
++        if (carry || r >= p) {
++            r -= p;
++            q |= 1;
++        }
+     }
+-    *zSig1 = term2;
++    *zSig0 = (uint64_t) (r >> 64);
++    *zSig1 = (uint64_t) r;
+     return q;
+ }
+ 
+@@ -68,8 +73,9 @@ static int reduce_trig_arg(int expDiff, int &zSign, uint64_t &aSig0, uint64_t &a
+         q = argument_reduction_kernel(aSig0, expDiff, &aSig0, &aSig1);
+     }
+     else {
+-        if (FLOAT_PI_HI <= aSig0) {
+-            aSig0 -= FLOAT_PI_HI;
++        /* 86Box-486: by the 66-bit pi/2 (the original subtracted FLOAT_PI_HI alone) */
++        if (! softfloat_lt128(aSig0, aSig1, FLOAT_PI_HI, FLOAT_PI_LO)) {
++            sub128(aSig0, aSig1, FLOAT_PI_HI, FLOAT_PI_LO, &aSig0, &aSig1);
+             q = 1;
+         }
+     }
+@@ -191,14 +197,14 @@ static floatx80 sincos_approximation(int neg, float128_t r, uint64_t quotient, s
+         r = poly_sin(r, status);
+     }
+ 
+-    floatx80 result = f128_to_extF80(r, &status);
+     if (quotient & 0x2)
+         neg = ! neg;
+ 
++    /* TetriumDX: round the signed result (a 487 rounds -|r| with RC down/up, not |r| then chs) */
+     if (neg)
+-        floatx80_chs(result);
++        r.v64 ^= UINT64_C(0x8000000000000000);
+ 
+-    return result;
++    return f128_to_extF80(r, &status);
+ }
+ 
+ // =================================================
+@@ -441,9 +447,10 @@ int ftan(floatx80 &a, softfloat_status_t &status)
+         r = f128_div(sin_r, cos_r, &status);
+     }
+ 
+-    a = f128_to_extF80(r, &status);
++    /* TetriumDX: round the signed result */
+     if (zSign)
+-        floatx80_chs(a);
++        r.v64 ^= UINT64_C(0x8000000000000000);
++    a = f128_to_extF80(r, &status);
+ 
+     return 0;
+ }
+diff --git a/src/cpu/softfloat3e/fyl2x.cc b/src/cpu/softfloat3e/fyl2x.cc
+index 058d6fa68..f694b9059 100644
+--- a/src/cpu/softfloat3e/fyl2x.cc
++++ b/src/cpu/softfloat3e/fyl2x.cc
+@@ -41,6 +41,19 @@ static const float128_t float128_two =
+ static const float128_t float128_ln2inv2 =
+     packFloat128(BX_CONST64(0x400071547652b82f), BX_CONST64(0xe1777d0ffda0d23a));
+ 
++/* 86Box-486: x * b rounded once to the extended format at the true exponent.  The float128 product of a
++   result below 2^-16382 is a float128 subnormal: f128_to_extF80 then raised DE (a real 487 never signals
++   DE for a computed result) and lost bits.  b (normalized: bExp may be <= 0) is built 2^4000h larger
++   instead (x, the logarithm, is a normal float128 >= 2^-71). */
++static floatx80 mul_to_extF80(float128_t x, int bSign, int32_t bExp, uint64_t bSig, softfloat_status_t &status)
++{
++    int32_t adj = (expF128UI64(x.v64) + bExp < 0x3FFF + 0x100) ? 0x4000 : 0;
++    float128_t b128 = softfloat_normRoundPackToF128(bSign, bExp + adj - 0x10, bSig, 0, &status);
++    float128_t p = f128_mul(x, b128, &status);
++    struct uint128 sig = softfloat_shortShiftLeft128(fracF128UI64(p.v64) | UINT64_C(0x0001000000000000), p.v0, 15);
++    return softfloat_roundPackToExtF80(signF128UI64(p.v64), expF128UI64(p.v64) - adj, sig.v64, sig.v0, 80, &status);
++}
++
+ #define SQRT2_HALF_SIG 	BX_CONST64(0xb504f333f9de6484)
+ 
+ #define L2_ARR_SIZE 20
+@@ -231,15 +244,13 @@ invalid:
+     /* using float128 for approximation */
+     /* ******************************** */
+ 
+-    float128_t b128 = softfloat_normRoundPackToF128(bSign, bExp-0x10, bSig, 0, &status);
+ 
+     uint64_t zSig0, zSig1;
+     shortShift128Right(aSig<<1, 0, 16, &zSig0, &zSig1);
+     float128_t x = packFloat128(0, aExp+0x3FFF, zSig0, zSig1);
+     x = poly_l2(x, status);
+     x = f128_add(x, i32_to_f128(ExpDiff), &status);
+-    x = f128_mul(x, b128, &status);
+-    return f128_to_extF80(x, &status);
++    return mul_to_extF80(x, bSign, bExp, bSig, status);
+ }
+ 
+ // =================================================
+@@ -373,11 +384,9 @@ invalid:
+     /* using float128 for approximation */
+     /* ******************************** */
+ 
+-    float128_t b128 = softfloat_normRoundPackToF128(bSign, bExp-0x10, bSig, 0, &status);
+ 
+     shortShift128Right(aSig<<1, 0, 16, &zSig0, &zSig1);
+     float128_t x = packFloat128(aSign, aExp, zSig0, zSig1);
+     x = poly_l2p1(x, status);
+-    x = f128_mul(x, b128, &status);
+-    return f128_to_extF80(x, &status);
++    return mul_to_extF80(x, bSign, bExp, bSig, status);
+ }
 diff --git a/src/cpu/x86.c b/src/cpu/x86.c
 index e57ebeb61..5469a2e2b 100644
 --- a/src/cpu/x86.c
@@ -844,6 +1143,308 @@ index 18a4d87ca..bce4c37b9 100644
              old_pc = cpu_state.pc;
              new_pc = readmeml(easeg, cpu_state.eaaddr);
              new_cs = readmemw(easeg, cpu_state.eaaddr + 4);
+diff --git a/src/cpu/x86_ops_fpu.h b/src/cpu/x86_ops_fpu.h
+index 49798070b..1671343be 100644
+--- a/src/cpu/x86_ops_fpu.h
++++ b/src/cpu/x86_ops_fpu.h
+@@ -11,8 +11,9 @@ opESCAPE_d8_a16(uint32_t fetchdat)
+         return 1;
+     int ret = x86_opcodes_d8_a16[(fetchdat >> 3) & 0x1f](fetchdat);
+     /* An instruction left unexecuted (#NM, a pending exception reported,
+-       an undefined escape's #UD) keeps the previous instruction's pointers */
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++       an undefined escape's #UD, a fault on its operand) keeps the previous
++       instruction's pointers */
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -31,7 +32,7 @@ opESCAPE_d8_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_d8_a32[(fetchdat >> 3) & 0x1f](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -51,7 +52,7 @@ opESCAPE_d9_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_d9_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -70,7 +71,7 @@ opESCAPE_d9_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_d9_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -90,7 +91,7 @@ opESCAPE_da_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_da_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -109,7 +110,7 @@ opESCAPE_da_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_da_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -129,7 +130,7 @@ opESCAPE_db_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_db_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -148,7 +149,7 @@ opESCAPE_db_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_db_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -168,7 +169,7 @@ opESCAPE_dc_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_dc_a16[(fetchdat >> 3) & 0x1f](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -187,7 +188,7 @@ opESCAPE_dc_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_dc_a32[(fetchdat >> 3) & 0x1f](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -207,7 +208,7 @@ opESCAPE_dd_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_dd_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -226,7 +227,7 @@ opESCAPE_dd_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_dd_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -246,7 +247,7 @@ opESCAPE_de_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_de_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -265,7 +266,7 @@ opESCAPE_de_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_de_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -285,7 +286,7 @@ opESCAPE_df_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_df_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -304,7 +305,7 @@ opESCAPE_df_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_opcodes_df_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+diff --git a/src/cpu/x86_ops_fpu_2386.h b/src/cpu/x86_ops_fpu_2386.h
+index 3014db125..b7bf15e9c 100644
+--- a/src/cpu/x86_ops_fpu_2386.h
++++ b/src/cpu/x86_ops_fpu_2386.h
+@@ -11,8 +11,9 @@ opESCAPE_d8_a16(uint32_t fetchdat)
+         return 1;
+     int ret = x86_2386_opcodes_d8_a16[(fetchdat >> 3) & 0x1f](fetchdat);
+     /* An instruction left unexecuted (#NM, a pending exception reported,
+-       an undefined escape's #UD) keeps the previous instruction's pointers */
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++       an undefined escape's #UD, a fault on its operand) keeps the previous
++       instruction's pointers */
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -31,7 +32,7 @@ opESCAPE_d8_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_d8_a32[(fetchdat >> 3) & 0x1f](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -51,7 +52,7 @@ opESCAPE_d9_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_d9_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -70,7 +71,7 @@ opESCAPE_d9_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_d9_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -90,7 +91,7 @@ opESCAPE_da_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_da_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -109,7 +110,7 @@ opESCAPE_da_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_da_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -129,7 +130,7 @@ opESCAPE_db_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_db_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -148,7 +149,7 @@ opESCAPE_db_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_db_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -168,7 +169,7 @@ opESCAPE_dc_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_dc_a16[(fetchdat >> 3) & 0x1f](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -187,7 +188,7 @@ opESCAPE_dc_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_dc_a32[(fetchdat >> 3) & 0x1f](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -207,7 +208,7 @@ opESCAPE_dd_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_dd_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -226,7 +227,7 @@ opESCAPE_dd_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_dd_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -246,7 +247,7 @@ opESCAPE_de_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_de_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -265,7 +266,7 @@ opESCAPE_de_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_de_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -285,7 +286,7 @@ opESCAPE_df_a16(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_df_a16[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
+@@ -304,7 +305,7 @@ opESCAPE_df_a32(uint32_t fetchdat)
+     else if (!fpu_softfloat && x87_legacy_pending_entry())
+         return 1;
+     int ret = x86_2386_opcodes_df_a32[fetchdat & 0xff](fetchdat);
+-    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED)) {
++    if (!x87_op_is_control(x87_op) && !(x87_op & X87_OP_NOT_EXECUTED) && !cpu_state.abrt) {
+         cpu_state.fpu_op = x87_op;
+         cpu_state.fpu_CS = cpu_state.temp_CS;
+         cpu_state.fpu_cs = cpu_state.temp_cs;
 diff --git a/src/cpu/x86_ops_inc_dec.h b/src/cpu/x86_ops_inc_dec.h
 index 8b9711aaa..e5bbe2efe 100644
 --- a/src/cpu/x86_ops_inc_dec.h
@@ -1244,7 +1845,7 @@ index 2b221d79c..cd152949d 100644
          x86gpf(NULL, 0);
          return 1;
 diff --git a/src/cpu/x86_ops_mov_seg.h b/src/cpu/x86_ops_mov_seg.h
-index c802a7446..650777374 100644
+index c802a7446..cca9d280e 100644
 --- a/src/cpu/x86_ops_mov_seg.h
 +++ b/src/cpu/x86_ops_mov_seg.h
 @@ -1,3 +1,4 @@
@@ -1252,7 +1853,11 @@ index c802a7446..650777374 100644
  static int
  opMOV_w_seg_a16(uint32_t fetchdat)
  {
-@@ -204,6 +205,12 @@ opMOV_seg_w_a16(uint32_t fetchdat)
+@@ -201,9 +202,16 @@ opMOV_seg_w_a16(uint32_t fetchdat)
+                 codegen_mov_ss_pair_pc = cs + cpu_state.pc;
+ #endif
+             cpu_state.oldpc  = cpu_state.pc;
++            cpu_state.temp_pc = cpu_state.pc; /* 86Box-486: the inline instruction's own x87 FIP */
              cpu_state.op32   = use32;
              cpu_state.ssegs  = 0;
              cpu_state.ea_seg = &cpu_state.seg_ds;
@@ -1265,7 +1870,11 @@ index c802a7446..650777374 100644
              fetchdat         = fastreadl(cs + cpu_state.pc);
              cpu_state.pc++;
              if (cpu_state.abrt)
-@@ -268,6 +275,12 @@ opMOV_seg_w_a32(uint32_t fetchdat)
+@@ -265,9 +273,16 @@ opMOV_seg_w_a32(uint32_t fetchdat)
+                 codegen_mov_ss_pair_pc = cs + cpu_state.pc;
+ #endif
+             cpu_state.oldpc  = cpu_state.pc;
++            cpu_state.temp_pc = cpu_state.pc; /* 86Box-486: the inline instruction's own x87 FIP */
              cpu_state.op32   = use32;
              cpu_state.ssegs  = 0;
              cpu_state.ea_seg = &cpu_state.seg_ds;
@@ -1278,7 +1887,7 @@ index c802a7446..650777374 100644
              fetchdat         = fastreadl(cs + cpu_state.pc);
              cpu_state.pc++;
              if (cpu_state.abrt)
-@@ -306,11 +319,15 @@ opLDS_w_a16(uint32_t fetchdat)
+@@ -306,11 +321,15 @@ opLDS_w_a16(uint32_t fetchdat)
      fetch_ea_16(fetchdat);
      ILLEGAL_ON(cpu_mod == 3);
      SEG_CHECK_READ(cpu_state.ea_seg);
@@ -1296,7 +1905,7 @@ index c802a7446..650777374 100644
      if (cpu_state.abrt)
          return 1;
      op_loadseg(seg, &cpu_state.seg_ds);
-@@ -331,7 +348,9 @@ opLDS_w_a32(uint32_t fetchdat)
+@@ -331,7 +350,9 @@ opLDS_w_a32(uint32_t fetchdat)
      fetch_ea_32(fetchdat);
      ILLEGAL_ON(cpu_mod == 3);
      SEG_CHECK_READ(cpu_state.ea_seg);
@@ -1307,7 +1916,7 @@ index c802a7446..650777374 100644
      addr = readmemw(easeg, cpu_state.eaaddr);
      seg  = readmemw(easeg, cpu_state.eaaddr + 2);
      if (cpu_state.abrt)
-@@ -354,11 +373,15 @@ opLDS_l_a16(uint32_t fetchdat)
+@@ -354,11 +375,15 @@ opLDS_l_a16(uint32_t fetchdat)
      fetch_ea_16(fetchdat);
      ILLEGAL_ON(cpu_mod == 3);
      SEG_CHECK_READ(cpu_state.ea_seg);
@@ -1325,7 +1934,7 @@ index c802a7446..650777374 100644
      if (cpu_state.abrt)
          return 1;
      op_loadseg(seg, &cpu_state.seg_ds);
-@@ -379,7 +402,9 @@ opLDS_l_a32(uint32_t fetchdat)
+@@ -379,7 +404,9 @@ opLDS_l_a32(uint32_t fetchdat)
      fetch_ea_32(fetchdat);
      ILLEGAL_ON(cpu_mod == 3);
      SEG_CHECK_READ(cpu_state.ea_seg);
@@ -1336,7 +1945,7 @@ index c802a7446..650777374 100644
      addr = readmeml(easeg, cpu_state.eaaddr);
      seg  = readmemw(easeg, cpu_state.eaaddr + 4);
      if (cpu_state.abrt)
-@@ -403,11 +428,15 @@ opLSS_w_a16(uint32_t fetchdat)
+@@ -403,11 +430,15 @@ opLSS_w_a16(uint32_t fetchdat)
      fetch_ea_16(fetchdat);
      ILLEGAL_ON(cpu_mod == 3);
      SEG_CHECK_READ(cpu_state.ea_seg);
@@ -1354,7 +1963,7 @@ index c802a7446..650777374 100644
      if (cpu_state.abrt)
          return 1;
      op_loadseg(seg, &cpu_state.seg_ss);
-@@ -428,7 +457,9 @@ opLSS_w_a32(uint32_t fetchdat)
+@@ -428,7 +459,9 @@ opLSS_w_a32(uint32_t fetchdat)
      fetch_ea_32(fetchdat);
      ILLEGAL_ON(cpu_mod == 3);
      SEG_CHECK_READ(cpu_state.ea_seg);
@@ -1365,7 +1974,7 @@ index c802a7446..650777374 100644
      addr = readmemw(easeg, cpu_state.eaaddr);
      seg  = readmemw(easeg, cpu_state.eaaddr + 2);
      if (cpu_state.abrt)
-@@ -451,11 +482,15 @@ opLSS_l_a16(uint32_t fetchdat)
+@@ -451,11 +484,15 @@ opLSS_l_a16(uint32_t fetchdat)
      fetch_ea_16(fetchdat);
      ILLEGAL_ON(cpu_mod == 3);
      SEG_CHECK_READ(cpu_state.ea_seg);
@@ -1383,7 +1992,7 @@ index c802a7446..650777374 100644
      if (cpu_state.abrt)
          return 1;
      op_loadseg(seg, &cpu_state.seg_ss);
-@@ -476,7 +511,9 @@ opLSS_l_a32(uint32_t fetchdat)
+@@ -476,7 +513,9 @@ opLSS_l_a32(uint32_t fetchdat)
      fetch_ea_32(fetchdat);
      ILLEGAL_ON(cpu_mod == 3);
      SEG_CHECK_READ(cpu_state.ea_seg);
@@ -1394,7 +2003,7 @@ index c802a7446..650777374 100644
      addr = readmeml(easeg, cpu_state.eaaddr);
      seg  = readmemw(easeg, cpu_state.eaaddr + 4);
      if (cpu_state.abrt)
-@@ -499,11 +536,15 @@ opLSS_l_a32(uint32_t fetchdat)
+@@ -499,11 +538,15 @@ opLSS_l_a32(uint32_t fetchdat)
          fetch_ea_16(fetchdat);                                                \
          SEG_CHECK_READ(cpu_state.ea_seg);                                     \
          ILLEGAL_ON(cpu_mod == 3);                                             \
@@ -1412,7 +2021,7 @@ index c802a7446..650777374 100644
          if (cpu_state.abrt)                                                   \
              return 1;                                                         \
          op_loadseg(seg, &sel);                                                \
-@@ -523,7 +564,9 @@ opLSS_l_a32(uint32_t fetchdat)
+@@ -523,7 +566,9 @@ opLSS_l_a32(uint32_t fetchdat)
          fetch_ea_32(fetchdat);                                                \
          SEG_CHECK_READ(cpu_state.ea_seg);                                     \
          ILLEGAL_ON(cpu_mod == 3);                                             \
@@ -1423,7 +2032,7 @@ index c802a7446..650777374 100644
          addr = readmemw(easeg, cpu_state.eaaddr);                             \
          seg  = readmemw(easeg, cpu_state.eaaddr + 2);                         \
          if (cpu_state.abrt)                                                   \
-@@ -546,11 +589,15 @@ opLSS_l_a32(uint32_t fetchdat)
+@@ -546,11 +591,15 @@ opLSS_l_a32(uint32_t fetchdat)
          fetch_ea_16(fetchdat);                                                \
          SEG_CHECK_READ(cpu_state.ea_seg);                                     \
          ILLEGAL_ON(cpu_mod == 3);                                             \
@@ -1441,7 +2050,7 @@ index c802a7446..650777374 100644
          if (cpu_state.abrt)                                                   \
              return 1;                                                         \
          op_loadseg(seg, &sel);                                                \
-@@ -571,7 +618,9 @@ opLSS_l_a32(uint32_t fetchdat)
+@@ -571,7 +620,9 @@ opLSS_l_a32(uint32_t fetchdat)
          fetch_ea_32(fetchdat);                                                \
          SEG_CHECK_READ(cpu_state.ea_seg);                                     \
          ILLEGAL_ON(cpu_mod == 3);                                             \
@@ -2194,7 +2803,7 @@ index 4bd8f8dda..72d5586d1 100644
          cycles -= timing_iret_rm;
      }
 diff --git a/src/cpu/x86_ops_stack.h b/src/cpu/x86_ops_stack.h
-index 183ddebc4..b1a10d842 100644
+index 183ddebc4..f44c1951e 100644
 --- a/src/cpu/x86_ops_stack.h
 +++ b/src/cpu/x86_ops_stack.h
 @@ -1,3 +1,4 @@
@@ -2810,7 +3419,11 @@ index 183ddebc4..b1a10d842 100644
      EBP = frame_ptr;
  
      if (stack32)
-@@ -697,6 +988,12 @@ opPOP_SS_w(uint32_t fetchdat)
+@@ -694,9 +985,16 @@ opPOP_SS_w(uint32_t fetchdat)
+     PREFETCH_RUN(is486 ? 3 : 7, 1, -1, 0, 0, 1, 0, 0);
+ 
+     cpu_state.oldpc  = cpu_state.pc;
++    cpu_state.temp_pc = cpu_state.pc; /* 86Box-486: the inline instruction's own x87 FIP */
      cpu_state.op32   = use32;
      cpu_state.ssegs  = 0;
      cpu_state.ea_seg = &cpu_state.seg_ds;
@@ -2823,7 +3436,11 @@ index 183ddebc4..b1a10d842 100644
      fetchdat         = fastreadl(cs + cpu_state.pc);
      cpu_state.pc++;
      if (cpu_state.abrt)
-@@ -729,6 +1026,12 @@ opPOP_SS_l(uint32_t fetchdat)
+@@ -726,9 +1024,16 @@ opPOP_SS_l(uint32_t fetchdat)
+     PREFETCH_RUN(is486 ? 3 : 7, 1, -1, 0, 0, 1, 0, 0);
+ 
+     cpu_state.oldpc  = cpu_state.pc;
++    cpu_state.temp_pc = cpu_state.pc; /* 86Box-486: the inline instruction's own x87 FIP */
      cpu_state.op32   = use32;
      cpu_state.ssegs  = 0;
      cpu_state.ea_seg = &cpu_state.seg_ds;
@@ -3324,6 +3941,318 @@ index 802ee1e04..75e7077e7 100644
      x86_int(1);
  }
  
+diff --git a/src/cpu/x87.h b/src/cpu/x87.h
+index 37ab258c2..939dd6bf2 100644
+--- a/src/cpu/x87.h
++++ b/src/cpu/x87.h
+@@ -336,6 +336,7 @@ FPU_save_regi_tag(extFloat80_t reg, int tag, int stnr)
+         } else if (!fpu_ignne) {               \
+             cpu_state.pc = cpu_state.oldpc;    \
+             x87_ferr_assert();                 \
++            trap &= ~(1 | T_FLAG); /* 86Box-486: not executed, no single-step trap */ \
+             x87_op |= X87_OP_NOT_EXECUTED;     \
+             return 1;                          \
+         }                                      \
+diff --git a/src/cpu/x87_ops_sf.h b/src/cpu/x87_ops_sf.h
+index 6ec88420f..b73ff0ad3 100644
+--- a/src/cpu/x87_ops_sf.h
++++ b/src/cpu/x87_ops_sf.h
+@@ -416,6 +416,7 @@ sf_FNSAVE_a16(UNUSED(uint32_t fetchdat))
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
+     CHECK_WRITE_EA((cpu_state.op32 & 0x100) ? 108 : 94);
++    PROBE_WRITE_EA((cpu_state.op32 & 0x100) ? 108 : 94);   /* 86Box-486: nothing written before a #PF */
+     offset = fpu_save_environment();
+     /* save all registers in stack order. */
+     for (int m = 0; m < 8; m++) {
+@@ -452,6 +453,7 @@ sf_FNSAVE_a32(uint32_t fetchdat)
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
+     CHECK_WRITE_EA((cpu_state.op32 & 0x100) ? 108 : 94);
++    PROBE_WRITE_EA((cpu_state.op32 & 0x100) ? 108 : 94);   /* 86Box-486: nothing written before a #PF */
+     offset = fpu_save_environment();
+     /* save all registers in stack order. */
+     for (int m = 0; m < 8; m++) {
+@@ -572,6 +574,7 @@ sf_FNSTENV_a16(UNUSED(uint32_t fetchdat))
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
+     CHECK_WRITE_EA((cpu_state.op32 & 0x100) ? 28 : 14);
++    PROBE_WRITE_EA((cpu_state.op32 & 0x100) ? 28 : 14);   /* 86Box-486: nothing written before a #PF */
+     fpu_save_environment();
+     if (cpu_state.abrt)
+         return 1; /* a faulting save leaves the FPU as it was */
+@@ -579,6 +582,7 @@ sf_FNSTENV_a16(UNUSED(uint32_t fetchdat))
+     fpu_state.cwd |= FPU_CW_Exceptions_Mask;
+     /* clear the B and ES bits in the status word */
+     fpu_state.swd &= ~(FPU_SW_Backward | FPU_SW_Summary);
++    x87_ferr_clear(); /* 86Box-486: ES cleared, FERR# down (and IGNNE# with it) */
+     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fstenv) : (x87_timings.fstenv * cpu_multi));
+     CONCURRENCY_CYCLES((fpu_type >= FPU_487SX) ? (x87_concurrency.fstenv) : (x87_concurrency.fstenv * cpu_multi));
+     return cpu_state.abrt;
+@@ -591,6 +595,7 @@ sf_FNSTENV_a32(uint32_t fetchdat)
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
+     CHECK_WRITE_EA((cpu_state.op32 & 0x100) ? 28 : 14);
++    PROBE_WRITE_EA((cpu_state.op32 & 0x100) ? 28 : 14);   /* 86Box-486: nothing written before a #PF */
+     fpu_save_environment();
+     if (cpu_state.abrt)
+         return 1; /* a faulting save leaves the FPU as it was */
+@@ -598,6 +603,7 @@ sf_FNSTENV_a32(uint32_t fetchdat)
+     fpu_state.cwd |= FPU_CW_Exceptions_Mask;
+     /* clear the B and ES bits in the status word */
+     fpu_state.swd &= ~(FPU_SW_Backward | FPU_SW_Summary);
++    x87_ferr_clear(); /* 86Box-486: ES cleared, FERR# down (and IGNNE# with it) */
+     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fstenv) : (x87_timings.fstenv * cpu_multi));
+     CONCURRENCY_CYCLES((fpu_type >= FPU_487SX) ? (x87_concurrency.fstenv) : (x87_concurrency.fstenv * cpu_multi));
+     return cpu_state.abrt;
+diff --git a/src/cpu/x87_ops_sf_load_store.h b/src/cpu/x87_ops_sf_load_store.h
+index 085912e6b..0f12100dc 100644
+--- a/src/cpu/x87_ops_sf_load_store.h
++++ b/src/cpu/x87_ops_sf_load_store.h
+@@ -197,6 +197,7 @@ sf_FBLD_PACKED_BCD_a16(uint32_t fetchdat)
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_READ(cpu_state.ea_seg);
+     CHECK_READ_EA(10);
++    PROBE_READ_EA(10);
+     load_reg_hi = readmemw(easeg, (cpu_state.eaaddr + 8) & 0xffff);
+     load_reg_lo = readmemq(easeg, cpu_state.eaaddr);
+     if (cpu_state.abrt)
+@@ -240,6 +241,7 @@ sf_FBLD_PACKED_BCD_a32(uint32_t fetchdat)
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_READ(cpu_state.ea_seg);
+     CHECK_READ_EA(10);
++    PROBE_READ_EA(10);
+     load_reg_hi = readmemw(easeg, cpu_state.eaaddr + 8);
+     load_reg_lo = readmemq(easeg, cpu_state.eaaddr);
+     if (cpu_state.abrt)
+@@ -418,6 +420,7 @@ sf_FLDe_a16(uint32_t fetchdat)
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_READ(cpu_state.ea_seg);
+     CHECK_READ_EA(10);
++    PROBE_READ_EA(10);
+     result.signif  = readmemq(easeg, cpu_state.eaaddr);
+     result.signExp = readmemw(easeg, cpu_state.eaaddr + 8);
+     if (cpu_state.abrt)
+@@ -445,6 +448,7 @@ sf_FLDe_a32(uint32_t fetchdat)
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_READ(cpu_state.ea_seg);
+     CHECK_READ_EA(10);
++    PROBE_READ_EA(10);
+     result.signif  = readmemq(easeg, cpu_state.eaaddr);
+     result.signExp = readmemw(easeg, cpu_state.eaaddr + 8);
+     if (cpu_state.abrt)
+@@ -505,6 +509,8 @@ sf_FISTiw_a16(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(2);
++    PROBE_WRITE_EA(2);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -541,6 +547,8 @@ sf_FISTiw_a32(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(2);
++    PROBE_WRITE_EA(2);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -576,6 +584,8 @@ sf_FISTPiw_a16(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(2);
++    PROBE_WRITE_EA(2);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -613,6 +623,8 @@ sf_FISTPiw_a32(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(2);
++    PROBE_WRITE_EA(2);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -650,6 +662,8 @@ sf_FISTil_a16(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(4);
++    PROBE_WRITE_EA(4);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -685,6 +699,8 @@ sf_FISTil_a32(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(4);
++    PROBE_WRITE_EA(4);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -720,6 +736,8 @@ sf_FISTPil_a16(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(4);
++    PROBE_WRITE_EA(4);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -757,6 +775,8 @@ sf_FISTPil_a32(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(4);
++    PROBE_WRITE_EA(4);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -794,6 +814,8 @@ sf_FISTPiq_a16(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(8);
++    PROBE_WRITE_EA(8);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -831,6 +853,8 @@ sf_FISTPiq_a32(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(8);
++    PROBE_WRITE_EA(8);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -873,6 +897,7 @@ sf_FBSTP_PACKED_BCD_a16(uint32_t fetchdat)
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
+     CHECK_WRITE_EA(10);
++    PROBE_WRITE_EA(10);
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -886,7 +911,7 @@ sf_FBSTP_PACKED_BCD_a16(uint32_t fetchdat)
+         if (sign)
+             save_val = -save_val;
+ 
+-        if (save_val > BX_CONST64(999999999999999999))
++        if (save_val > BX_CONST64(999999999999999999) || save_val < 0)   /* (-2^63: out of range too, as a real 486) */
+             softfloat_setFlags(&status, softfloat_flag_invalid); // throw away other flags
+ 
+         if (!(status.softfloat_exceptionFlags & softfloat_flag_invalid)) {
+@@ -938,6 +963,7 @@ sf_FBSTP_PACKED_BCD_a32(uint32_t fetchdat)
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
+     CHECK_WRITE_EA(10);
++    PROBE_WRITE_EA(10);
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -951,7 +977,7 @@ sf_FBSTP_PACKED_BCD_a32(uint32_t fetchdat)
+         if (sign)
+             save_val = -save_val;
+ 
+-        if (save_val > BX_CONST64(999999999999999999))
++        if (save_val > BX_CONST64(999999999999999999) || save_val < 0)   /* (-2^63: out of range too, as a real 486) */
+             softfloat_setFlags(&status, softfloat_flag_invalid); // throw away other flags
+ 
+         if (!(status.softfloat_exceptionFlags & softfloat_flag_invalid)) {
+@@ -999,6 +1025,8 @@ sf_FSTs_a16(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(4);
++    PROBE_WRITE_EA(4);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -1034,6 +1062,8 @@ sf_FSTs_a32(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(4);
++    PROBE_WRITE_EA(4);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -1069,6 +1099,8 @@ sf_FSTPs_a16(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(4);
++    PROBE_WRITE_EA(4);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -1107,6 +1139,8 @@ sf_FSTPs_a32(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(4);
++    PROBE_WRITE_EA(4);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -1145,6 +1179,8 @@ sf_FSTd_a16(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(8);
++    PROBE_WRITE_EA(8);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -1180,6 +1216,8 @@ sf_FSTd_a32(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(8);
++    PROBE_WRITE_EA(8);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -1215,6 +1253,8 @@ sf_FSTPd_a16(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(8);
++    PROBE_WRITE_EA(8);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -1254,6 +1294,8 @@ sf_FSTPd_a32(uint32_t fetchdat)
+     FPU_check_pending_exceptions();
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
++    CHECK_WRITE_EA(8);
++    PROBE_WRITE_EA(8);   /* 86Box-486: the destination checked before the FPU runs (#GP / #PF first, A / D set also when an unmasked exception stores nothing) */
+     clear_C1();
+     if (IS_TAG_EMPTY(0)) {
+         FPU_exception(fetchdat, FPU_EX_Stack_Underflow, 0);
+@@ -1292,6 +1334,7 @@ sf_FSTPe_a16(uint32_t fetchdat)
+     fetch_ea_16(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
+     CHECK_WRITE_EA(10);
++    PROBE_WRITE_EA(10);
+     if (cpu_state.abrt)
+         return 1;
+     save_reg = floatx80_default_nan;
+@@ -1327,6 +1370,7 @@ sf_FSTPe_a32(uint32_t fetchdat)
+     fetch_ea_32(fetchdat);
+     SEG_CHECK_WRITE(cpu_state.ea_seg);
+     CHECK_WRITE_EA(10);
++    PROBE_WRITE_EA(10);
+     if (cpu_state.abrt)
+         return 1;
+     save_reg = floatx80_default_nan;
 diff --git a/src/mem/mem.c b/src/mem/mem.c
 index 2063a0d67..82d81d726 100644
 --- a/src/mem/mem.c

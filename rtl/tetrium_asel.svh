@@ -3,10 +3,10 @@
 // A-stage operand selects, decoded one cycle early (in D) and registered.
 //   bsel  base register, one-hot by GPR index (AX CX DX BX SP BP SI DI)
 //   isel  index: GPR one-hot [7:0], AL [8] (XLAT)
-//   dsel  displacement (one-hot OR): disp, disp + operand size (EA2; 0F 01: + 2; registered,
+//   dsel  displacement (one-hot OR): disp, disp + operand size (EA2; 0F 01: + 2; x87: + 4; registered,
 //         so not valid in an instruction's first uop), vec, vec2, imm, ~imm, +1, -1, aoff,
 //         {imm[15:3], aoff[2:0]} (descriptor of an immediate selector),
-//         {imm[7:0], aoff[2:0]} (IDT gate)
+//         {imm[7:0], aoff[2:0]} (IDT gate), disp + 8 (EA3: x87 80-bit operands; registered)
 //   ssel  segment ES CS SS DS FS GS, descriptor table (GDT / LDT by the selector's TI),
 //         IDT, TSS (none = 0: linear, A-executed ops)
 //   aex   the A stage computes this uop's register result (see below)
@@ -14,9 +14,9 @@
 //   areg  destination GPR of an A-executed uop
 //   scl   index scale (32-bit addressing)
 //   dscm  the base is a selector: masked to its index (& FFF8)
-localparam int AS_B = 0, AS_I = 8, AS_D = 17, AS_DW = 11, AS_S = 28, AS_SW = 9,
-               AS_AEX = 37, AS_ASUB = 38, AS_AREG = 39, AS_SCL = 42, AS_DSCM = 44;
-localparam int ASEL_W = 45;
+localparam int AS_B = 0, AS_I = 8, AS_D = 17, AS_DW = 12, AS_S = 29, AS_SW = 9,
+               AS_AEX = 38, AS_ASUB = 39, AS_AREG = 40, AS_SCL = 43, AS_DSCM = 45;
+localparam int ASEL_W = 46;
 // bsel / isel / scl / dss of the instruction's modrm (+ SIB) come from decode
 // (ea_b, ea_i, ea_s, dss; for a register modrm ea_b names the r/m register); the
 // uop's address mode picks what is used.
@@ -35,12 +35,12 @@ function automatic logic [ASEL_W-1:0] asel(input logic [AF_BITS-1:0] af, input l
   b = '0; i = '0; d = '0; sg = '0; sc = '0; dm = 1'b0;
   si = sovr_v ? sovr : (dss ? 3'd2 : 3'd3);
   case (am)
-    AM_EA, AM_EA2, AM_EAC: begin
+    AM_EA, AM_EA2, AM_EA3, AM_EAC: begin
       b = ea_b; i = ea_i; sc = ea_s;
-      d[0] = (am != AM_EA2); d[1] = (am == AM_EA2);
+      d[0] = (am != AM_EA2) && (am != AM_EA3); d[1] = (am == AM_EA2); d[11] = (am == AM_EA3);
       sg[si] = 1'b1;
     end
-    AM_TA: sg[si] = 1'b1;
+    AM_TA, AM_TAH: begin d[8] = 1'b1; sg[si] = 1'b1; end   // (T0 + aoff; no TA uop of the SX microcode has an aoff)
     AM_TAS: sg[2] = 1'b1;
     AM_POP, AM_POPN: begin b[4] = 1'b1; sg[2] = 1'b1; end
     AM_SI: begin b[6] = 1'b1; sg[sovr_v ? sovr : 3'd3] = 1'b1; end

@@ -102,9 +102,10 @@ module tetrium_biu #(
   localparam logic [4:0] BM = 5'(NBL - 1);
   // single access: the (up to) two 32-bit words it touches; beats are its
   // pieces (words, or 16-bit halves on a 16-bit bus) from piece bo on
+  // (the write stream uses word 0: ba[0] / bs[0] / bd hold the store being issued)
   logic [31:2] ba [2];
   logic [3:0]  bs [2];
-  logic [31:0] bd [2];
+  logic [31:0] bd;          // data rotated to its byte lanes (the same for both words)
   logic [1:0]  bo;
   logic        bwe;
   logic [1:0]  btga;
@@ -114,11 +115,8 @@ module tetrium_biu #(
   wire busy = (jt != J_NONE);
   wire ws   = (jt == J_WS);
 
-  // write stream request register
+  // write stream request register (address, byte enables, data in ba[0] / bs[0] / bd)
   logic        rq_v;
-  logic [31:2] rq_adr;
-  logic [3:0]  rq_sel;
-  logic [31:0] rq_dat;
   logic        rq_h;          // 16-bit bus: half being issued
   logic [3:0]  outs;          // write beats issued, not yet acked
   logic        gact;          // 128-bit: fill rows still to be written
@@ -131,29 +129,31 @@ module tetrium_biu #(
     fa = {fln[31:LB], LB'(0)} | 32'(((ni + fsb) & BM) * BB);
     wb_cyc  = busy;
     wb_stb  = ws ? rq_v : (busy && (ni < nb));
-    wb_we   = ws ? 1'b1 : bwe;
-    wb_tga  = ws ? 2'd0 : btga;
+    wb_we   = bwe;
+    wb_tga  = btga;
     if (BB == 2) begin
       logic [31:2] a;
       logic [3:0]  s;
       logic [31:0] d;
       logic        h;
-      a = ws ? rq_adr : ba[ps[1]];
-      s = ws ? rq_sel : bs[ps[1]];
-      d = ws ? rq_dat : bd[ps[1]];
-      h = ws ? rq_h   : ps[0];
-      wb_adr  = fm && !ws ? fa[31:AB] : (32-AB)'({a, h});
-      wb_sel  = fm && !ws ? '1 : BB'(h ? s[3:2] : s[1:0]);
+      // (write stream: bo = ni = 0)
+      a = ba[ps[1]];
+      s = bs[ps[1]];
+      d = bd;
+      h = ws ? rq_h : ps[0];
+      wb_adr  = fm ? fa[31:AB] : (32-AB)'({a, h});
+      wb_sel  = fm ? '1 : BB'(h ? s[3:2] : s[1:0]);
       wb_dato = BUS_DW'(h ? d[31:16] : d[15:0]);
     end else begin
       logic [31:2] a;
       logic [3:0]  s;
       logic [31:0] d;
-      a = ws ? rq_adr : ba[ni[0]];
-      s = ws ? rq_sel : bs[ni[0]];
-      d = ws ? rq_dat : bd[ni[0]];
-      wb_adr  = fm && !ws ? fa[31:AB] : a[31:AB];
-      wb_sel  = fm && !ws ? '1 : BB'(BB'(s) << (BB > 4 ? {a[AB-1 > 2 ? AB-1 : 2:2], 2'b00} : 0));
+      // (write stream: ni = 0)
+      a = ba[ni[0]];
+      s = bs[ni[0]];
+      d = bd;
+      wb_adr  = fm ? fa[31:AB] : a[31:AB];
+      wb_sel  = fm ? '1 : BB'(BB'(s) << (BB > 4 ? {a[AB-1 > 2 ? AB-1 : 2:2], 2'b00} : 0));
       wb_dato = BUS_DW'({4{d}});
     end
   end
@@ -189,7 +189,7 @@ module tetrium_biu #(
 
   // stream: load the next entry when the request register is free (or being accepted)
   wire ws_beat  = ws && rq_v && !wb_stall;
-  wire ws_acc   = ws_beat && (BB != 2 || rq_h || rq_sel[3:2] == 2'b00);
+  wire ws_acc   = ws_beat && (BB != 2 || rq_h || bs[0][3:2] == 2'b00);
   // fills do not overtake stores: a stream runs until the store buffer is empty (a fill
   // must see code just written; the job order below also puts stores before fills)
   wire [3:0] outs_n = outs + (ws_beat ? 4'd1 : 4'd0) - ((ws && wb_ack) ? 4'd1 : 4'd0);
@@ -302,7 +302,7 @@ module tetrium_biu #(
     end else if (ws) begin
       outs <= outs_n;
       if (ws_load) begin
-        rq_v <= 1'b1; rq_adr <= sb_adr; rq_sel <= sb_be; rq_dat <= sb_dat;
+        rq_v <= 1'b1; ba[0] <= sb_adr; bs[0] <= sb_be; bd <= sb_dat;
         rq_h <= (sb_be[1:0] == 2'b00);
       end else if (ws_acc) rq_v <= 1'b0;
       else if (ws_beat) rq_h <= 1'b1;
@@ -326,13 +326,12 @@ module tetrium_biu #(
         logic [31:0] d;
         logic [3:0]  bm;
         logic [7:0]  be8;
-        logic [63:0] d64;
         logic [3:0]  pv;      // 16-bit bus: halves with bytes
         l0 = du_lin; l4 = du_lin4; sz = du_sz; d = io_wdata; rd = 1'b1;
         btga <= 2'd0;
         if (nj == J_PW) begin
-          l0 = {pw_adr, 2'b00}; l4 = pw_adr + 30'd1; sz = 2'd2; d = pw_wdat; rd = !pw_we;
-        end else if (io_req) begin
+          l0 = {pw_adr, 2'b00}; sz = 2'd2; d = pw_wdat; rd = !pw_we;    // (one aligned word: l4 unused)
+        end else if (nj == J_IO) begin
           l0 = {16'h0, io_port}; l4 = {16'h0, io_port[15:2]} + 30'd1; sz = io_sz;
           rd = !io_we;
           btga <= io_inta ? 2'd2 : 2'd1;
@@ -341,14 +340,13 @@ module tetrium_biu #(
         end
         bm  = (sz == 2'd0) ? 4'b0001 : (sz == 2'd1) ? 4'b0011 : 4'b1111;
         be8 = 8'({4'b0000, bm} << l0[1:0]);
-        d64 = 64'({32'h0, d} << {l0[1:0], 3'b000});
         two = |be8[7:4];
         for (int k = 0; k < 4; k++) pv[k] = |be8[2*k +: 2];
         lo_lane <= l0[1:0];
         jt <= nj;
         ni <= '0; na <= '0;
         if (nj == J_WS) begin
-          rq_v <= 1'b1; rq_adr <= sb_adr; rq_sel <= sb_be; rq_dat <= sb_dat; outs <= '0;
+          rq_v <= 1'b1; outs <= '0;
           rq_h <= (sb_be[1:0] == 2'b00);
         end
         fm <= (nj == J_DF || nj == J_IF);
@@ -359,15 +357,15 @@ module tetrium_biu #(
           // (16-bit bus: beats are half words, the first one even)
           fsb <= (`DC_CWF && nj == J_DF) ? 5'((7'({df_cw, 2'b00}) & 7'(`LINE_B - 1)) >> AB) : 5'd0;
         end else begin
-          ba[0] <= l0[31:2];
+          // (write stream: the store buffer head, a write)
+          ba[0] <= (nj == J_WS) ? sb_adr : l0[31:2];
           ba[1] <= l4;
-          bs[0] <= be8[3:0];
+          bs[0] <= (nj == J_WS) ? sb_be : be8[3:0];
           bs[1] <= be8[7:4];
-          bd[0] <= d64[31:0];
-          bd[1] <= d64[63:32];
-          bwe <= !rd;
+          bd    <= (nj == J_WS) ? sb_dat : 32'({d, d} >> {~l0[1:0] + 2'd1, 3'b000});
+          bwe <= !rd || (nj == J_WS);
           if (BB == 2) begin
-            bo <= pv[0] ? 2'd0 : 2'd1;
+            bo <= (pv[0] || nj == J_WS) ? 2'd0 : 2'd1;
             nb <= 5'(pv[0]) + 5'(pv[1]) + 5'(pv[2]) + 5'(pv[3]);
           end else begin
             bo <= 2'd0;

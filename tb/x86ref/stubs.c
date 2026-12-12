@@ -23,6 +23,8 @@
 
 extern ref_io_t ref_io;
 extern int      ref_irq_pending, ref_irq_vector;
+extern int      ref_fpu_on, ref_irq13;
+extern uint32_t ref_irq13_n;
 
 /* ---- configuration variables normally owned by 86box.c / config.c */
 int      cpu             = 0;
@@ -64,7 +66,17 @@ picinterrupt(void)
     ref_irq_pending = 0;
     return ref_irq_vector;
 }
-void picint_common(uint16_t num, int level, int set, uint8_t *irq_state) { (void) num; (void) level; (void) set; (void) irq_state; }
+/* the PIC itself is the testbench's; only IRQ13 is tracked (the x87's FERR# with CR0.NE=0,
+   cleared by OUT F0h) so the testbench can compare the DUT's ferr pin with it */
+void
+picint_common(uint16_t num, int level, int set, uint8_t *irq_state)
+{
+    (void) level; (void) irq_state;
+    if (num & (1 << 13)) {
+        ref_irq13 = !!set;
+        ref_irq13_n += !!set;
+    }
+}
 int  ioapic_external_interrupt_pending(void) { return 0; }
 int  ioapic_external_interrupt_vector(void) { return -1; }
 int  ioapic_lint1_raise(void) { return 0; }
@@ -100,9 +112,21 @@ void timer_set_new_tsc(uint64_t new_tsc) { (void) new_tsc; }
 uint8_t  inb(uint16_t port) { return ref_io.in ? (uint8_t) ref_io.in(port, 1) : 0xff; }
 uint16_t inw(uint16_t port) { return ref_io.in ? (uint16_t) ref_io.in(port, 2) : 0xffff; }
 uint32_t inl(uint16_t port) { return ref_io.in ? ref_io.in(port, 4) : 0xffffffffu; }
-void outb(uint16_t port, uint8_t val) { if (ref_io.out) ref_io.out(port, 1, val); }
-void outw(uint16_t port, uint16_t val) { if (ref_io.out) ref_io.out(port, 2, val); }
-void outl(uint16_t port, uint32_t val) { if (ref_io.out) ref_io.out(port, 4, val); }
+/* port F0h on an i486DX board: clears IRQ13 and sets the IGNNE# latch while FERR# is up
+   (86Box cpu.c cpu_write, whose io_handler registration is a no-op here); the write still
+   goes to the testbench like any other OUT */
+static void
+f0_write(uint16_t port, int size)
+{
+    if (ref_fpu_on && (port <= 0xf0) && (port + size > 0xf0)) {
+        picintc(1 << 13);
+        if (fpu_ferr)
+            fpu_ignne = 1;
+    }
+}
+void outb(uint16_t port, uint8_t val) { f0_write(port, 1); if (ref_io.out) ref_io.out(port, 1, val); }
+void outw(uint16_t port, uint16_t val) { f0_write(port, 2); if (ref_io.out) ref_io.out(port, 2, val); }
+void outl(uint16_t port, uint32_t val) { f0_write(port, 4); if (ref_io.out) ref_io.out(port, 4, val); }
 void
 io_handler(uint8_t set, uint16_t base, uint16_t size,
            uint8_t (*inb)(uint16_t addr, void *priv),

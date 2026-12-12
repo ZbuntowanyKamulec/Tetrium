@@ -21,13 +21,17 @@
 #include <86box/timer.h>
 #include <86box/machine.h>
 #include "386_common.h"
+#include "x87_sf.h"
 #include "x86ref.h"
 
 /* shared with stubs.c */
 ref_io_t ref_io;
 int      ref_irq_pending = 0, ref_irq_vector = 0;
+int      ref_fpu_on = 0;     /* i486DX model (ref_set_fpu) */
+int      ref_irq13  = 0;     /* IRQ13 line as the model drives it (stubs.c picint_common) */
+uint32_t ref_irq13_n = 0;    /* times it was raised (FERR# assertions) */
 
-extern int fpu_type, machine, cpu, cpu_use_dynarec;
+extern int fpu_type, fpu_softfloat, machine, cpu, cpu_use_dynarec;
 extern uint32_t mem_size;
 extern int cpu_debug_regs_486;
 
@@ -145,10 +149,11 @@ ref_init(uint32_t mem_kb, const ref_io_t *io)
         ref_io = *io;
     machine         = 0;
     mem_size        = mem_kb;
-    fpu_type        = FPU_NONE;
+    fpu_type        = ref_fpu_on ? FPU_INTERNAL : FPU_NONE;
+    fpu_softfloat   = ref_fpu_on;
     cpu_use_dynarec = 0;
     cpu             = 0;
-    cpu_f           = cpu_get_family("i486sx");
+    cpu_f           = cpu_get_family(ref_fpu_on ? "i486dx" : "i486sx");
     if (cpu_f == NULL)
         return -1;
 
@@ -179,6 +184,84 @@ ref_reset(void)
     flushmmucache();
     wlog_n          = 0;
     ref_irq_pending = 0;
+    ref_irq13       = 0;
+    ref_irq13_n     = 0;
+}
+
+void
+ref_set_fpu(int on)
+{
+    ref_fpu_on = !!on;
+}
+int
+ref_has_fpu(void)
+{
+    return ref_fpu_on;
+}
+void
+ref_get_fpu(ref_fpu_t *f)
+{
+    memset(f, 0, sizeof *f);
+    if (!ref_fpu_on)
+        return;
+    f->cwd = fpu_state.cwd;
+    f->swd = (fpu_state.swd & ~0x3800) | ((fpu_state.tos & 7) << 11);
+    f->tag = fpu_state.tag;
+    /* the architectural pointers: cpu_state.fpu_* (fpu_state.fip etc. only stage an FLDENV image) */
+    f->fop = cpu_state.fpu_op & 0x7ff;
+    f->fip = cpu_state.fpu_pc;
+    f->fdp = cpu_state.fpu_ea;
+    f->fcs = cpu_state.fpu_CS;
+    f->fds = cpu_state.fpu_DS;
+    for (int i = 0; i < 8; i++) {
+        f->st_sig[i] = fpu_state.st_space[i].signif;
+        f->st_se[i]  = fpu_state.st_space[i].signExp;
+    }
+    f->tos   = fpu_state.tos & 7;
+    f->ferr  = !!fpu_ferr;
+    f->ignne = !!fpu_ignne;
+    f->irq13 = !!ref_irq13;
+    f->ferr_n = ref_irq13_n;
+}
+void
+ref_set_fpu_st(int phys, uint16_t se, uint64_t sig)
+{
+    fpu_state.st_space[phys & 7].signExp = se;
+    fpu_state.st_space[phys & 7].signif  = sig;
+}
+void
+ref_put_fpu(const ref_fpu_t *f)
+{
+    uint16_t tag = 0;
+    fpu_state.cwd = f->cwd;
+    fpu_state.tos = f->tos & 7;
+    fpu_state.swd = (f->swd & ~0x3800) | ((f->tos & 7) << 11);
+    for (int i = 0; i < 8; i++) {
+        uint16_t e = f->st_se[i] & 0x7fff, t;
+        fpu_state.st_space[i].signExp = f->st_se[i];
+        fpu_state.st_space[i].signif  = f->st_sig[i];
+        if (((f->tag >> (2 * i)) & 3) == 3)
+            t = 3;
+        else if (!e && !f->st_sig[i])
+            t = 1;                                   /* zero */
+        else if (e && e != 0x7fff && (f->st_sig[i] >> 63))
+            t = 0;                                   /* valid */
+        else
+            t = 2;                                   /* special */
+        tag |= t << (2 * i);
+    }
+    fpu_state.tag = tag;
+    fpu_state.foo = f->fop; fpu_state.fip = f->fip; fpu_state.fdp = f->fdp;
+    fpu_state.fcs = f->fcs; fpu_state.fds = f->fds;
+    cpu_state.fpu_op = f->fop; cpu_state.fpu_pc = f->fip; cpu_state.fpu_ea = f->fdp;
+    cpu_state.fpu_CS = f->fcs; cpu_state.fpu_DS = f->fds;
+    cpu_state.fpu_cs = cpu_state.fpu_ds = 0;
+}
+void
+ref_set_fpu_sw(uint16_t mask, uint16_t val)
+{
+    mask &= ~0x3800;
+    fpu_state.swd = (fpu_state.swd & ~mask) | (val & mask);
 }
 
 void
@@ -551,6 +634,9 @@ static struct {
     int         stack32, oldcpl, optype;
     uint16_t    oldcs, cur_status;
     uint32_t    dr6;
+    fpu_state_t fpu;          /* (x87: an instruction undone here changed no FPU state) */
+    int         ferr, ignne, irq13;
+    uint32_t    irq13_n;
 } snap;
 int x86ref_xfer_on;      /* (386_dynarec.c: no trap after a transfer beyond the CS limit) */
 static uint32_t xf_ph, xf_pc0;    /* (the transfer being run: a step's first instruction, or the one after MOV / POP SS) */
@@ -599,6 +685,11 @@ snap_take(void)
     snap.optype     = optype;
     snap.oldcs      = oldcs;
     snap.cur_status = cpu_cur_status;
+    snap.fpu        = fpu_state;
+    snap.ferr       = fpu_ferr;
+    snap.ignne      = fpu_ignne;
+    snap.irq13      = ref_irq13;
+    snap.irq13_n    = ref_irq13_n;
 }
 /* undo the step (registers and the memory written since log entry w0), then
    deliver #GP(0) at the instruction as exec386 does for a faulting one */
@@ -626,6 +717,11 @@ xfer_fault(int w0, int keep)
     optype         = snap.optype;
     oldcs          = CS;
     cpu_cur_status = snap.cur_status;
+    fpu_state      = snap.fpu;
+    fpu_ferr       = snap.ferr;
+    fpu_ignne      = snap.ignne;
+    ref_irq13      = snap.irq13;
+    ref_irq13_n    = snap.irq13_n;
     flushmmucache();
     cpu_state.oldpc = cpu_state.pc;
     x86gpf(NULL, 0);
@@ -710,6 +806,9 @@ static struct {
     x86seg      gdt, ldt, idt, tr;
     int         stack32, oldcpl, nmi_enable;
     uint16_t    cur_status;
+    fpu_state_t fpu;
+    int         ferr, ignne, irq13;
+    uint32_t    irq13_n;
 } hs;
 void
 ref_hold_shutdown(int on)
@@ -726,6 +825,7 @@ hs_take(void)
     hs.use32 = use32; hs.stack32 = stack32; hs.oldcpl = oldcpl; hs.nmi_enable = nmi_enable;
     hs.gdt = gdt; hs.ldt = ldt; hs.idt = idt; hs.tr = tr;
     hs.cur_status = cpu_cur_status;
+    hs.fpu = fpu_state; hs.ferr = fpu_ferr; hs.ignne = fpu_ignne; hs.irq13 = ref_irq13; hs.irq13_n = ref_irq13_n;
 }
 static void
 hs_restore(void)
@@ -736,6 +836,7 @@ hs_restore(void)
     use32 = hs.use32; stack32 = hs.stack32; oldcpl = hs.oldcpl; nmi_enable = hs.nmi_enable;
     gdt = hs.gdt; ldt = hs.ldt; idt = hs.idt; tr = hs.tr;
     cpu_cur_status = hs.cur_status;
+    fpu_state = hs.fpu; fpu_ferr = hs.ferr; fpu_ignne = hs.ignne; ref_irq13 = hs.irq13; ref_irq13_n = hs.irq13_n;
     cpu_halted = 0;
     /* (RF set, as the fault deliveries left it: the saved EIP points at the instruction, as
        in a fault's frame; what a 486 holds in shutdown is not documented) */
@@ -804,6 +905,29 @@ ref_step(void)
             xf_ph = ph0; xf_pc0 = pc0; xf_cs = cs0;
             run_one();
             x86ref_xfer_on = 0;
+            /* a fault in a delivery exec386 makes after the block (#MF: x86_int(16) for new_ne, a
+               #DB trap) is left pending for the next call: delivered here, in this step, as the
+               DUT does (a second one is #DF, a third resets) */
+            if (cpu_state.abrt && !x86_was_reset) {
+                int a, second;
+                oldcs           = CS;
+                cpu_state.oldpc = cpu_state.pc;
+                a               = cpu_state.abrt & ABRT_MASK;
+                cpu_state.abrt  = 0;
+                x86_doabrt(a);
+                if (cpu_state.abrt) {
+                    second         = cpu_state.abrt & ABRT_MASK;
+                    cpu_state.abrt = 0;
+                    cpu_state.pc   = cpu_state.oldpc;
+                    x86_fault_in_delivery(a, second);
+                    if (cpu_state.abrt) {
+                        cpu_state.abrt = 0;
+                        softresetx86();
+                        ref_apply_cfg();
+                    }
+                }
+                trp = 1;
+            }
         }
         /* (a delivered fault leaves EIP at its handler, inside the limit) */
         if (xfer && !x86_was_reset && (cpu_state.pc > cpu_state.seg_cs.limit_high) &&
@@ -830,6 +954,44 @@ ref_step(void)
         r |= REF_STEP_HALT;
     if (trp)
         r |= REF_STEP_FAULT;
+    return r;
+}
+
+/* an NMI (nmi) or the testbench's INTR (vector 8) taken where the DUT shut down (the
+   delivery failed): delivered here, as ref_step does an instruction (REF_STEP_RESET when it
+   ends in a triple fault; with the shutdown held, the state from before it stays) */
+int
+ref_deliver_step(int nmi)
+{
+    int r = 0;
+    if (hold_shut)
+        hs_take();
+    x86_was_reset = 0;
+    if (nmi)
+        ref_nmi();
+    else
+        ref_interrupt(8);
+    /* a fault in the delivery (as run_one: delivered, a second one is #DF, a third resets) */
+    if (cpu_state.abrt) {
+        int a          = cpu_state.abrt & ABRT_MASK;
+        cpu_state.abrt = 0;
+        x86_doabrt(a);
+        if (cpu_state.abrt) {
+            int second     = cpu_state.abrt & ABRT_MASK;
+            cpu_state.abrt = 0;
+            cpu_state.pc   = cpu_state.oldpc;
+            x86_fault_in_delivery(a, second);
+            if (cpu_state.abrt) {
+                cpu_state.abrt = 0;
+                softresetx86();
+                ref_apply_cfg();
+            }
+        }
+    }
+    if (x86_was_reset)
+        r |= REF_STEP_RESET;
+    if (x86_was_reset && hold_shut)
+        hs_restore();
     return r;
 }
 

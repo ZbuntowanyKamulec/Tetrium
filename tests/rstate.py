@@ -3,7 +3,11 @@
 # Copyright (C) 2026 ZbuntowanyKamulec
 """Random starting-state generator for the lockstep fuzzer (tests/rfuzz.sh).
 
-Usage: rstate.py <out.bin> <seed> [nretire]       (also writes <out>.txt: a one-line summary)
+Usage: rstate.py <out.bin> <seed> [nretire] [--x87]       (also writes <out>.txt: a one-line summary)
+
+--x87 (the FPU build): rgen386's x87 items; the loader FRSTORs a random image first (x87img), IF set,
+handlers: IRQ 13 (75h) FNCLEX / OUT F0h / both, #NM clears EM / TS and restarts (most seeds), #MF
+FNCLEX before it resumes (most seeds)
 
 Each seed gives a random CPU state that a loader reaches through code, from real mode at
 0100:0000 (no state is forced into either model), then the random code of tests/rgen386.py:
@@ -54,6 +58,7 @@ SYSPAGES = [0x01] + list(range(0x60, 0x6C)) + list(range(0x80, 0xA0)) + list(ran
 FAULTS = (0, 5, 6, 7, 10, 11, 12, 13, 16, 17)
 ERRC = (8, 10, 11, 12, 13, 14, 17)
 CS_, SS_, DS_, ES_, FS_, GS_ = 0x1000, 0x7000, 0x3000, 0xB000, 0x4000, 0x5000
+X87IMG = 0x1C00                                # --x87: the image the loader FRSTORs (real mode, before CR0)
 
 
 def desc(base, lim, acc, fl):
@@ -327,6 +332,8 @@ class State:
                 fl |= 0x100
         if self.v86:
             fl |= 0x20000
+        if G.X87:
+            fl |= 0x200         # (IF: a CR0.NE = 0 freeze waits for IRQ 13)
         cr0 = 0x11 | (0x80000000 if self.pg else 0)
         for b, p in ((0x10000, 0.5), (0x40000, 0.5), (0x20, 0.5), (2, 0.3), (4, 0.15), (8, 0.2), (0x40000000, 0.2)):
             if self.bits(p):
@@ -365,7 +372,10 @@ class State:
 
         # loader: real mode -> CR0 (PE, PG ...) -> 32-bit ring 0 -> the state
         a = Asm(LOADER)
-        a(0xFA, 0x2E, 0x66, 0x0F, 0x01, 0x16)
+        a(0xFA)
+        if G.X87:
+            a(*self.x87img())
+        a(0x2E, 0x66, 0x0F, 0x01, 0x16)
         a.w(GDTRA - LOADER)
         a(0x2E, 0x66, 0x0F, 0x01, 0x1E)
         a.w(IDTR - LOADER)
@@ -454,6 +464,27 @@ class State:
         self.tags.append('esp=%08x' % esp)
         return cpte
 
+    def x87img(self):
+        """--x87: a random FRSTOR image at X87IMG (16- or 32-bit real-mode format): CW, SW flags /
+        CC / TOP, tags (empty or not), pointers, eight values; returns the loader's FRSTOR"""
+        q = random.Random(self.seed * 7 + 0x87)
+        g = G.Gen(self.seed ^ 0x87)
+        o = q.random() < 0.4
+        cw = g.x87cw()
+        sw = (q.randrange(8) << 11) | (q.randrange(65536) & 0x4700) | \
+             ((q.randrange(64) if q.random() < 0.6 else 0) | (0x40 if q.random() < 0.1 else 0))
+        tw = 0
+        for i in range(8):
+            tw |= (3 if q.random() < 0.4 else q.randrange(3)) << (2 * i)
+        ip, dp, op = q.randrange(1 << 20), q.randrange(1 << 20), q.randrange(1 << 11)
+        if o:
+            env = struct.pack('<7I', cw, sw, tw, ip & 0xFFFF, ((ip >> 16) << 12) | op, dp & 0xFFFF, (dp >> 16) << 12)
+        else:
+            env = struct.pack('<7H', cw, sw, tw, ip & 0xFFFF, ((ip >> 16) << 12) | op, dp & 0xFFFF, (dp >> 16) << 12)
+        self.put(X87IMG, env + b''.join(bytes(g.fval('t')) for _ in range(8)))
+        self.tags.append('x87cw=%04x,sw=%04x' % (cw, sw))
+        return ([0x66] if o else []) + [0x2E, 0xDD, 0x26] + list(struct.pack('<H', X87IMG - LOADER))
+
     def put(self, addr, b):
         self.chunks.append((addr, bytes(b)))
 
@@ -471,6 +502,20 @@ class State:
             stubs += a.done().ljust(16, b'\xCC')
         self.put(HND, stubs)
         a = Asm(COMMON)
+        if G.X87:   # IRQ 13: FNCLEX / OUT F0h (IGNNE#) / both;  #NM: EM / TS cleared, restart (or resumed);
+                    # #MF: FNCLEX first (or not), resumed
+            q = random.Random(self.seed * 13 + 0x75)
+            i13, nmr, mfc = q.randrange(3), q.random() < 0.6, q.random() < 0.6
+            a(0x83, 0xF8, 0x75)
+            a.j([0x0F, 0x84], 'i13')
+            if nmr:
+                a(0x83, 0xF8, 7)
+                a.j([0x0F, 0x84], 'nm')
+            if mfc:
+                a(0x83, 0xF8, 16)
+                a.j([0x0F, 0x85], 'nmf')
+                a(0xDB, 0xE2)
+                a.L('nmf')
         a(0x83, 0xF8, 14)
         a.j([0x0F, 0x84], 'pf')
         a(0x83, 0xF8, 1)
@@ -494,6 +539,12 @@ class State:
         a(0x58, 0xCF)
         a.L('stop')
         a(0xFA, 0xF4, 0xEB, 0xFC)
+        if G.X87:
+            a.L('i13')
+            a(*[[0xDB, 0xE2], [0xB0, 0x00, 0xE6, 0xF0], [0xB0, 0x00, 0xE6, 0xF0, 0xDB, 0xE2]][i13])
+            a(0x58, 0xCF)
+            a.L('nm')       # mov eax, cr0 ; and eax, ~0Ch ; mov cr0, eax ; pop eax ; iret
+            a(0x0F, 0x20, 0xC0, 0x83, 0xE0, 0xF3, 0x0F, 0x22, 0xC0, 0x58, 0xCF)
         # #PF: [esp] eax, [esp+4] error code, [esp+8] EIP, [esp+12] CS
         a.L('pf')
         a(0x53, 0x1E, 0x66, 0xBB)                               # push ebx ; push ds ; mov bx, FLAT ; mov ds, bx
@@ -606,8 +657,9 @@ class State:
 
 
 def main():
-    out, seed = sys.argv[1], int(sys.argv[2])
-    nret = int(sys.argv[3]) if len(sys.argv) > 3 else 3000
+    av = [x for x in sys.argv if not x.startswith('--')]      # (--x87: rgen386 reads it too)
+    out, seed = av[1], int(av[2])
+    nret = int(av[3]) if len(av) > 3 else 3000
     s = State(seed, nret)
     cpte = s.build()
     with open(out, 'wb') as f:

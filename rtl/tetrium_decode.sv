@@ -26,11 +26,14 @@
 `define UCODE_FILE "ucode_rom.hex"
 `endif
 import tetrium_pkg::*;
-module tetrium_decode (
+module tetrium_decode #(
+    parameter bit HAS_FPU = 1'b0       // x87: ESC dispatches to the FPU sequences (see below)
+) (
     input  logic        clk,
     input  logic        rst,
     input  logic        cs_d,          // default operand / address size of the code segment (1 = 32 bit)
     input  logic        pm,            // protected mode (CR0.PE, not V86): protected-mode dispatch (pm_ent)
+    input  logic        fpnm,          // CR0.EM or TS: ESC takes the #NM entry (D8-DF) even with an FPU
     input  logic        iochk,         // I/O instructions check the permission bitmap (CPL > IOPL, V86)
     // block queue from fetch
     input  logic        q_push,
@@ -62,13 +65,14 @@ module tetrium_decode (
     input  logic [4:0]  inject_cnt,    // micro-loop count
     output logic        c_ecv,
     // A stage handshake
-    input  logic        hold_a,
+    input  logic        hold_a,        // (agu's copy for the A registers / ROM)
+    input  logic        hold_a_l,      // (agu's copy for D1: IR capture, position / prefix state)
     input  logic        a_repkill,     // A kills a REP iteration (CX==0)
     output logic        a_valid,
     output logic        a_vld_eff,
     output logic        a_last,        // uop in A ends the instruction
     output logic [AF_BITS-1:0] a_af,
-    output logic [44:0] a_sel,         // predecoded A-stage operand selects (tetrium_asel.svh)
+    output logic [45:0] a_sel,         // predecoded A-stage operand selects (tetrium_asel.svh)
     output logic [UW_BITS-1:0] a_uw,
 `ifdef UCOV
     output logic [ROM_AW-1:0] a_upc,  // ROM address of a_uw (microcode coverage, testbench)
@@ -110,6 +114,7 @@ module tetrium_decode (
   logic [1:0]  c_eas;          // index scale
   logic        c_dss;          // default segment SS (else DS)
 `include "ucode_class.svh"
+`include "ucode_disp.svh"
 `include "tetrium_asel.svh"
 `include "tetrium_pdec.svh"
 
@@ -118,9 +123,6 @@ module tetrium_decode (
   logic [2:0]  qs   [4];
   logic [2:0]  qe   [4];
   logic        qpt  [4];
-  logic [31:0] qptg [4];
-  logic [31:3] qlin [4];
-  logic [31:0] qip  [4];
   logic [3:0]  qbid [4];     // branch predictor snapshot id of the block
   logic [8*PDW-1:0] qpd [4]; // per-byte predecode
   logic [2:0]  cnt;
@@ -131,6 +133,9 @@ module tetrium_decode (
   // eoff >= 8 means q[0] is consumed: it is shifted out this cycle (pop comes
   // straight from the register) while decoding continues in q[1].  eoff >= 16
   // (after an instruction that ended in the third block): pop only.
+  // (max_fanout: Vivado only.  Quartus `maxfan` 24 here and 12 on eo_* was tried:
+  //  worse on all three seeds, 73.4 / 73.3 / 71.8 vs 82.2 / 73.7 / 74.5 MHz; the copies move the fanout
+  //  to the last LUT of the loop, which then drives 18-20 copies)
   (* max_fanout = 24 *) logic [4:0]  eoff;
   logic        wait_s;   // next instruction starts at the start offset of block cb (not yet known)
   logic        skip;     // block cb ends in a predicted-taken branch already consumed
@@ -144,7 +149,19 @@ module tetrium_decode (
   wire  [2:0]  cb_e  = cb ? qe[1]  : qe[0];
   wire         cb_pt = cb ? qpt[1] : qpt[0];
   wire  [2:0]  nb_s  = cb ? qs[2]  : qs[1];
-  wire  [31:0] cur_ip = (cb ? qip[1] : qip[0]) + {29'd0, off};
+  // the block's IP, predicted target and linear address are kept by block id (fetch's
+  // 16-entry snapshot ring: an id is not reused while its block is in the queue or IR)
+  logic [31:0] bip_rd, bpt_rd;
+  logic [31:3] blin_rd;
+  logic [3:0]  ir_bid, d_tbid_q;
+  wire  [3:0]  cb_bid = cb ? qbid[1] : qbid[0];
+  tetrium_lutram #(.AW(4), .DW(32), .NR(1)) u_bip (.clk(clk), .clr(1'b0), .we(q_push),
+      .waddr(q_bid), .wdata(q_ip), .raddr(cb_bid), .rdata(bip_rd));
+  tetrium_lutram #(.AW(4), .DW(32), .NR(1)) u_bpt (.clk(clk), .clr(1'b0), .we(q_push),
+      .waddr(q_bid), .wdata(q_ptgt), .raddr(ir_bid), .rdata(bpt_rd));
+  tetrium_lutram #(.AW(4), .DW(29), .NR(1)) u_blin (.clk(clk), .clr(1'b0), .we(q_push),
+      .waddr(q_bid), .wdata(q_lin), .raddr(d_tbid_q), .rdata(blin_rd));
+  wire  [31:0] cur_ip = bip_rd + {29'd0, off};
 
   // length select form (see lsel): the shift tree on Cyclone V, or with DEC_LTREE (sim)
 `ifdef ALTERA
@@ -184,7 +201,7 @@ module tetrium_decode (
   // effective sizes: eo_* = CS.D ^ pfx_* kept in registers (CS.D changes only with a flush;
   // the idle cycles after it reload them): after an issue (iss_q) the prefixes are void
   // and eo_* = CS.D, so os1 / as1 come straight from a register
-  (* max_fanout = 24 *) logic eo_os, eo_as;
+  (* max_fanout = 12 *) logic eo_os, eo_as;
   wire         os1  = eo_os;
   wire         as1  = eo_as;
 
@@ -199,26 +216,31 @@ module tetrium_decode (
     logic       modrm, sib;
     logic [2:0] immc, disp;
     logic [2:0] imm;      // immediate bytes
-    logic [3:0] len, ipos;
+    logic [3:0] len;
+    logic [2:0] ipos;     // 1 + modrm + SIB + displacement: at most 7
   } lf_t;
-  lf_t lfp [16];
-  always_comb begin
+  // (formed for both values of the 0F state, which selects after the position select:
+  //  pr_0f stays off the 16 length computations)
+  lf_t lfp [2][16];
+  always_comb for (int g = 0; g < 2; g++) begin
     logic [24*PDW-1:0] three;
     logic [191:0]      thrd;
     three = {qpd[2], qpd[1], qpd[0]};
     thrd  = {qd[2], qd[1], qd[0]};
     for (int p = 0; p < 16; p++) begin
       logic [PDW-1:0] a0, a1;
+      logic       pgv;
       logic [7:0] b1, b2;                           // modrm and SIB candidates
       logic       m, sb, ob;
       logic [2:0] ic, dp, im;
+      pgv = (g == 1);
       a0 = three[p*PDW +: PDW];
       a1 = three[(p+1)*PDW +: PDW];
       ob = thrd[p*8];                               // opcode bit 0 (group 3: ib / iz)
       b1 = thrd[(p+1)*8 +: 8];
       b2 = thrd[(p+2)*8 +: 8];
-      m  = pg1 ? a0[6] : a0[2];
-      ic = pg1 ? ((a0[8:7] == 2'd1) ? 3'd1 : (a0[8:7] == 2'd2) ? 3'd3 : 3'd0) : a0[5:3];
+      m  = pgv ? a0[6] : a0[2];
+      ic = pgv ? ((a0[8:7] == 2'd1) ? 3'd1 : (a0[8:7] == 2'd2) ? 3'd3 : 3'd0) : a0[5:3];
       sb = as1 && m && a1[9];
       if (!m)                   dp = 3'd0;
       else if (b1[7:6] == 2'd1) dp = 3'd1;
@@ -235,24 +257,24 @@ module tetrium_decode (
         3'd7: im = (b1[5:4] != 2'b00) ? 3'd0 : !ob ? 3'd1 : os1 ? 3'd4 : 3'd2;
         default: im = 3'd0;
       endcase
-      lfp[p].praw  = a0[0] || a0[1];
-      lfp[p].pfx   = !pg1 && (a0[0] || a0[1]);
-      lfp[p].modrm = m;
-      lfp[p].sib   = sb;
-      lfp[p].immc  = ic;
-      lfp[p].disp  = dp;
-      lfp[p].imm   = im;
-      lfp[p].ipos  = 4'd1 + {3'd0, m} + {3'd0, sb} + {1'b0, dp};
-      lfp[p].len   = 4'd1 + {3'd0, m} + {3'd0, sb} + {1'b0, dp} + {1'b0, im};
+      lfp[g][p].praw  = a0[0] || a0[1];
+      lfp[g][p].pfx   = !pgv && (a0[0] || a0[1]);
+      lfp[g][p].modrm = m;
+      lfp[g][p].sib   = sb;
+      lfp[g][p].immc  = ic;
+      lfp[g][p].disp  = dp;
+      lfp[g][p].imm   = im;
+      lfp[g][p].ipos  = 3'd1 + {2'd0, m} + {2'd0, sb} + dp;
+      lfp[g][p].len   = 4'd1 + {3'd0, m} + {3'd0, sb} + {1'b0, dp} + {1'b0, im};
     end
   end
   lf_t       lf;
-  assign     lf      = lfp[eoff[3:0]];
+  assign     lf      = pg1 ? lfp[1][eoff[3:0]] : lfp[0][eoff[3:0]];
   wire       l_pfx   = lf.pfx;
 `ifdef DEC_LTREE
   // (Cyclone V: the length is only used for iend here; summed after the select, so the 16
   //  per-position length adders and their select go away)
-  wire [3:0] len     = lf.ipos + {1'b0, lf.imm};
+  wire [3:0] len     = {1'b0, lf.ipos} + {1'b0, lf.imm};
 `else
   wire [3:0] len     = lf.len;
 `endif
@@ -295,11 +317,10 @@ module tetrium_decode (
   logic        pg, os32, as32, i_sv, i_lock;
   logic [2:0]  i_s;
   logic [1:0]  i_rep;
-  logic [31:0] ir_ipstart, ir_ptgt;
+  logic [31:0] ir_ipstart;
   logic [31:0] ir_cbip;
   logic [4:0]  ir_iend;
   logic        ir_pt;
-  logic [3:0]  ir_bid;
   wire [7:0] w0 = wb[0], w1 = wb[1], w2 = wb[2];
 
   // ------------------------------------------------------------ D2: fields of the instruction in IR
@@ -324,12 +345,12 @@ module tetrium_decode (
   wire        sibp   = ir_lf.sib;
   wire [2:0]  dbytes = ir_lf.disp;  // displacement bytes: 0, 1, 2, 4
   wire [3:0] dpos = sibp ? 4'd3 : 4'd2;
-  wire [3:0] ipos = ir_lf.ipos;
+  wire [2:0] ipos = ir_lf.ipos;
   logic [31:0] dw, iw;       // 4 bytes at the displacement / immediate position
   always_comb begin
     for (int k = 0; k < 4; k++) begin
       dw[k*8 +: 8] = wb[4'(dpos + 4'(k))];
-      iw[k*8 +: 8] = (ipos + 4'(k) <= 4'd10) ? wb[4'(ipos + 4'(k))] : 8'h00;
+      iw[k*8 +: 8] = wb[4'({1'b0, ipos} + 4'(k))];             // (ipos + k <= 10)
     end
   end
   wire [31:0] w14 = {wb[4], wb[3], wb[2], wb[1]};       // 4 bytes after the opcode
@@ -430,37 +451,55 @@ module tetrium_decode (
   end
   logic [2:0] sreg;
   always_comb begin
-    if (!pg)
+    if (!pg) begin
       case (w0)
         8'h8C, 8'h8E: sreg = w1[5:3];
         8'hC4:        sreg = 3'd0;
         8'hC5:        sreg = 3'd3;
         default:      sreg = {1'b0, w0[4:3]};
       endcase
-    else
+      // (x87 ESC: the memory operand's segment, kept as FDS)
+      if (HAS_FPU && (w0[7:3] == 5'b11011)) sreg = i_sv ? i_s : dss ? 3'd2 : 3'd3;
+    end else
       case (w0)
         8'hB2:        sreg = 3'd2;
         8'hA8, 8'hA9, 8'hB5: sreg = 3'd5;
         default:      sreg = 3'd4;                       // A0 A1 B4
       endcase
   end
-  // group opcodes
-  wire        grp  = pg ? (w0 == 8'h00 || w0 == 8'h01 || w0 == 8'hBA) : (w0[7:4] == 4'hF && w0[2:1] == 2'b11);
-  wire [2:0]  gsel = pg ? ((w0 == 8'h00) ? 3'd4 : (w0 == 8'h01) ? 3'd5 : 3'd6) : {1'b0, w0[3], w0[0]};
-  // dispatch index
+  // dispatch: ROM address and first-uop A fields from the dispatch table (M10K), read at the
+  // IR capture by {pm, page, opcode, mod3}; group opcodes by {1, 01, group, reg, mod3} in the
+  // undefined 0F 40-7F range (a real 0F 40-7F reads 0F 3F: the same #UD entry)
   // (cs_d and pm change only through serializing instructions: a refetch follows)
-  wire [10:0] didx0 = grp ? 11'(GROUP_BASE) | 11'({gsel, w1[5:3], mod3}) : {1'b0, pg, w0, mod3};
+  logic [DISP_W-1:0] dtab;
   // (I/O instructions at CPL > IOPL / in V86: the sequence with the bitmap check)
   wire [ROM_AW+AF_BITS:0] ioe = io_ent(w0);
   wire              iov   = iochk && !pg && ioe[ROM_AW+AF_BITS];
-  // protected mode: the instructions with their own sequence (static dispatch condition)
-  wire [ROM_AW+AF_BITS:0] pme = grp ? pm_ent_g({gsel, w1[5:3], mod3}) : pm_ent_n({pg, w0, mod3});
+  wire [ROM_AW-1:0] didx  = iov ? ioe[ROM_AW+AF_BITS-1:AF_BITS] : dtab[DISP_W-1 -: ROM_AW];
+  wire [AF_BITS-1:0] af1  = iov ? ioe[AF_BITS-1:0] : disp_af(dtab);
+`ifdef SIM
+  // reference: the opcode-class / group / protected-mode tables
+  wire        grp  = pg ? (w0 == 8'h00 || w0 == 8'h01 || w0 == 8'hBA) : (w0[7:4] == 4'hF && w0[2:1] == 2'b11);
+  wire [2:0]  gsel = pg ? ((w0 == 8'h00) ? 3'd4 : (w0 == 8'h01) ? 3'd5 : 3'd6) : {1'b0, w0[3], w0[0]};
+  // (x87: the page-1 opcode and mod3 bit the decoder dispatches an ESC at, see esc1)
+  wire        esc  = HAS_FPU && !pg && (w0[7:3] == 5'b11011) && !fpnm;
+  wire        pgx  = pg || esc;
+  // (a real 0F 38 / 40-7F / E0-FF dispatches to 0F 3F)
+  wire        ud4x = pg && (w0[7:6] == 2'b01 || w0[7:5] == 3'b111 || w0 == 8'h38);
+  wire [7:0]  w0x  = esc ? (mod3 ? 8'h38 : {3'b111, w0[2:0], w1[5:4]}) : ud4x ? 8'h3F : w0;
+  wire        m3x  = !esc ? mod3 : mod3 ? ((w0[2:0] == 3'd7) && (w1 == 8'hE0)) : w1[3];
+  wire [10:0] didx0 = grp ? 11'(GROUP_BASE) | 11'({gsel, w1[5:3], mod3}) : {1'b0, pgx, w0x, m3x};
+  wire [ROM_AW+AF_BITS:0] pme = grp ? pm_ent_g({gsel, w1[5:3], mod3}) : pm_ent_n({pgx, w0x, m3x});
   wire              pmv   = pm && pme[ROM_AW+AF_BITS];
-  wire [ROM_AW-1:0] didx  = iov ? ioe[ROM_AW+AF_BITS-1:AF_BITS] : pmv ? pme[ROM_AW+AF_BITS-1:AF_BITS] : ROM_AW'(didx0);
-  // first-uop A-fields from the opcode class
+  wire [ROM_AW-1:0] didx_r = iov ? ioe[ROM_AW+AF_BITS-1:AF_BITS] : pmv ? pme[ROM_AW+AF_BITS-1:AF_BITS] : ROM_AW'(didx0);
   wire [AF_BITS-1:0] af1r = grp ? grp_af({gsel, w1[5:3], mod3}) :
-                            pg  ? class0f_af(opclass0f(w0), mod3) : class_af(opclass(w0), mod3);
-  wire [AF_BITS-1:0] af1  = iov ? ioe[AF_BITS-1:0] : pmv ? pme[AF_BITS-1:0] : af1r;
+                            pgx ? class0f_af(opclass0f(w0x), m3x) : class_af(opclass(w0), mod3);
+  wire [AF_BITS-1:0] af1_r = iov ? ioe[AF_BITS-1:0] : pmv ? pme[AF_BITS-1:0] : af1r;
+  always_ff @(posedge clk)
+    if (!rst && ir_issue && ((didx != didx_r && !(ud4x && didx == ROM_AW'({1'b0, 1'b1, 8'h3F, mod3}))) || af1 != af1_r))
+      $fatal(1, "decode: dispatch table %h %h differs from the tables %h %h (op %h %h pg %0d pm %0d)",
+             didx, af1, didx_r, af1_r, w0, w1, pg, pm);
+`endif
 
 
   // ------------------------------------------------------------ issue logic
@@ -469,7 +508,7 @@ module tetrium_decode (
   // Both possible current blocks (cb = 0: q0.., cb = 1: q1..) are evaluated
   // in parallel from registers; cb selects at the end.
   // (length 12: whether the byte after an 11-byte instruction can be skipped)
-  logic [12:1] k_en, k_eae, k_bad, k_xpt;
+  logic [12:1] r_en, r_eae, r_bad, r_xpt;   // (direct form from off + k: the SIM reference for k_*)
   logic [1:0]  k_bb  [13];      // block (relative to cb) whose BTB entry made a bad prediction
   logic [1:0]  k_lb  [13];      // block holding the last byte
   logic [4:0]  k_end [13];
@@ -504,13 +543,53 @@ module tetrium_decode (
         bb[c] = b2 ? 2'd2 : b1 ? 2'd1 : 2'd0;
         xp[c] = xb1 && (last[4:3] == 2'd1) && (last[2:0] == ne);
       end
-      k_en[k]  = cb ? en[1]  : en[0];
-      k_eae[k] = cb ? eae[1] : eae[0];
-      k_bad[k] = cb ? bd[1] : bd[0];
+      r_en[k]  = cb ? en[1]  : en[0];
+      r_eae[k] = cb ? eae[1] : eae[0];
+      r_bad[k] = cb ? bd[1] : bd[0];
       k_bb[k]  = cb ? bb[1] : bb[0];
-      k_xpt[k] = cb ? xp[1]  : xp[0];
+      r_xpt[k] = cb ? xp[1]  : xp[0];
     end
     k_end[0] = '0; k_bb[0] = '0; k_lb[0] = '0;
+  end
+  // The same flags as per-byte flags: each depends only on the current block c (eoff[3]) and
+  // the instruction's last byte r = off + k - 1 (relative to block c, 0..18), not on off and k
+  // apart, so they are formed from registers for every (c, r) and eoff only selects (one
+  // 16:1 select per length, like the window bytes): the off + k compares stay off the
+  // decoder's position loop.  t_pte: the instruction ends on block c's or the next block's
+  // predicted-taken end.
+  logic [12:1] k_en, k_bad, k_xpt, k_pte;
+  always_comb begin
+    logic [18:0] t_en [2], t_bad [2], t_xpt [2], t_pte [2];
+    for (int tc = 0; tc < 2; tc++)
+      for (int tr = 0; tr <= 18; tr++) begin
+        logic [4:0] tl;
+        logic [2:0] tce, tne, tn2e;
+        logic       tcp, tnp, tn2p, tnv, tn2v, tx1, tx2;
+        tl  = 5'(tr);
+        tce = qe[tc]; tne = qe[tc+1]; tn2e = qe[tc+2];
+        tcp = qpt[tc]; tnp = qpt[tc+1]; tn2p = qpt[tc+2];
+        tnv  = (tc == 0) ? (cnt >= 3'd2) : (cnt >= 3'd3);
+        tn2v = (tc == 0) ? (cnt >= 3'd3) : (cnt >= 3'd4);
+        t_en[tc][tr]  = (tl <= {2'b0, tce}) ||
+                        ((tce == 3'd7) && tnv && (tl[4:3] == 2'd1) && (tl[2:0] <= tne)) ||
+                        ((tce == 3'd7) && tnv && (tne == 3'd7) && tn2v && (tl[4:3] == 2'd2) && (tl[2:0] <= tn2e));
+        tx1 = !tcp && tnv && tnp && (tl[4:3] != 2'd0);
+        tx2 = !tcp && tnv && !tnp && tn2v && tn2p && (tl[4:3] == 2'd2);
+        t_bad[tc][tr] = (tcp && (tl > {2'b0, tce})) || (tx1 && ((tl[4:3] == 2'd2) || (tl[2:0] > tne))) ||
+                        (tx2 && (tl[2:0] >= tn2e));
+        t_xpt[tc][tr] = tx1 && (tl[4:3] == 2'd1) && (tl[2:0] == tne);
+        t_pte[tc][tr] = (tcp && (tl == {2'b0, tce})) || t_xpt[tc][tr];
+      end
+    for (int k = 1; k <= 12; k++) begin
+      logic [15:0] sen, sbad, sxpt, spte;
+      for (int p = 0; p < 16; p++) begin
+        sen[p]  = t_en [p / 8][(p % 8) + k - 1];
+        sbad[p] = t_bad[p / 8][(p % 8) + k - 1];
+        sxpt[p] = t_xpt[p / 8][(p % 8) + k - 1];
+        spte[p] = t_pte[p / 8][(p % 8) + k - 1];
+      end
+      k_en[k] = sen[eoff[3:0]]; k_bad[k] = sbad[eoff[3:0]]; k_xpt[k] = sxpt[eoff[3:0]]; k_pte[k] = spte[eoff[3:0]];
+    end
   end
   // selected by the length directly (16:1 multiplexers)
   wire [15:0] v_bad = {4'd0, k_bad[11:1], 1'b0};
@@ -522,17 +601,30 @@ module tetrium_decode (
   // not after an 0F escape consumed alone (the byte after it is the opcode)
   logic [15:0] v_ok, v_pte, v_wt, v_sk, v_k66, v_k67, v_k0f;
   logic [4:0]  v_na [16], v_nb [16];   // next position without / with the skipped prefix
-  wire         esc0 = !pg1 && (f0 == 8'h0F);
+  // prefix-or-escape flag of the window's bytes from the stored predecode (pfx | esc), rotated
+  // like fw: the 8-bit compares stay off the position loop.  Within that set the byte is told
+  // apart by a few of its bits: 66 = 0110_0110, 67 = 0110_0111 (the only ones with b7 = 0, b6 = 1,
+  // b1 = 1), 0F = 0000_1111 (the only one with b3 = 1, b0 = 1).  Used for the byte at eoff only:
+  // on the window bytes (v_k66 / v_k67 / v_k0f) the bit tests together with fpx map +256 ALUTs
+  // bigger than the byte compares (Quartus 17); the full form costs +448 ALUTs in all
+  logic [11:0] fpx;
+  always_comb begin
+    logic [31:0] pxa;
+    for (int j = 0; j < 32; j++) pxa[j] = qpd[j / 8][(j % 8) * PDW] || qpd[j / 8][(j % 8) * PDW + 1];
+    for (int k = 0; k < 12; k++) fpx[k] = pxa[5'(eoff[3:0]) + 5'(k)];
+  end
+  function automatic logic is66(input logic [7:0] b); is66 = !b[7] && b[6] && b[1] && !b[0]; endfunction
+  function automatic logic is67(input logic [7:0] b); is67 = !b[7] && b[6] && b[1] &&  b[0]; endfunction
+  function automatic logic is0f(input logic [7:0] b); is0f = b[3] && b[0];                    endfunction
+  wire         esc0 = !pg1 && fpx[0] && is0f(f0);
   always_comb begin
     logic [12:1] pte;
     v_ok = '0; v_pte = '0; v_wt = '0; v_sk = '0; v_k66 = '0; v_k67 = '0; v_k0f = '0;
     for (int k = 0; k < 16; k++) begin v_na[k] = '0; v_nb[k] = '0; end
-    for (int k = 1; k <= 12; k++) pte[k] = (cb_pt && k_eae[k]) || k_xpt[k];
+    for (int k = 1; k <= 12; k++) pte[k] = k_pte[k];
     for (int k = 1; k <= 11; k++) begin
       logic px, sk;
-      px = (fw[k] == 8'h26) || (fw[k] == 8'h2E) || (fw[k] == 8'h36) || (fw[k] == 8'h3E) ||
-           (fw[k] == 8'h64) || (fw[k] == 8'h65) || (fw[k] == 8'h66) || (fw[k] == 8'h67) ||
-           (fw[k] == 8'hF0) || (fw[k] == 8'hF2) || (fw[k] == 8'hF3) || (fw[k] == 8'h0F);
+      px = fpx[k];
       // (!pte[k] is implied by !k_bad[k + 1] but synthesizes faster here; pte[k + 1]: a
       // stale prediction ending on the prefix byte itself)
       sk = px && !pte[k] && k_en[k+1] && !k_bad[k+1] && !pte[k+1] && !(k == 1 && esc0);
@@ -575,7 +667,7 @@ module tetrium_decode (
   end
 `endif
   // next IP = block IP + iend (D2, from IR)
-  wire [31:0] cb_ip = cb ? qip[1] : qip[0];
+  wire [31:0] cb_ip = bip_rd;
   wire [31:0] nx_ip = ir_cbip + {27'd0, ir_iend};
   // a prefix / escape byte is always 1 byte long
   wire       pfx_ok    = hv && k_en[1] && !k_bad[1] && !bpfx;
@@ -595,12 +687,12 @@ module tetrium_decode (
   // D2 issues IR to A1 when A does not hold; D1 catches the next instruction in
   // IR when IR is free or issuing (both outcomes of hold_a formed, hold_a selects)
   wire ir_go_nh = ir_v && take && !seq_more;
-  wire ir_issue = ir_go_nh && !hold_a;
+  wire ir_issue = ir_go_nh && !hold_a_l;
   wire capok    = take && hv && !bpfx && !l_pfx && lsel(v_ok, lf);
   wire cap_nh   = capok && (!ir_v || ir_go_nh);
   wire cap_h    = capok && !ir_v;
-  wire cap      = hold_a ? cap_h : cap_nh;
-  wire ir_den   = hold_a ? !ir_v : (!ir_v || ir_go_nh);   // IR may take a new instruction
+  wire cap      = hold_a_l ? cap_h : cap_nh;
+  wire ir_den   = hold_a_l ? !ir_v : (!ir_v || ir_go_nh);   // IR may take a new instruction
   wire use_pfx = take && l_pfx && pfx_ok;
   // (registered: nothing could be consumed last cycle and nothing could change since:
   // no push, no queue / position movement of its own; the core's drain detection only)
@@ -614,6 +706,26 @@ module tetrium_decode (
   logic d_stq_ref;
   always_ff @(posedge clk) d_stq_ref <= !rst && take && !capok && !use_pfx && !q_push && !big && !skip && !(wait_s && blkv);
   always_ff @(posedge clk) if (!rst && d_starve != (d_stq_ref && !ir_v && !a_valid)) $fatal(1, "decode: d_starve differs");
+  // the stored predecode's prefix / escape flag is that of the byte; the bit tests match the
+  // byte compares on prefix / escape bytes
+  always_ff @(posedge clk)
+    if (!rst && hv)
+      for (int k = 0; k <= 11; k++)
+        if ((k == 0 || k_en[k]) &&
+            (fpx[k] != ((fw[k] == 8'h26) || (fw[k] == 8'h2E) || (fw[k] == 8'h36) || (fw[k] == 8'h3E) ||
+                        (fw[k] == 8'h64) || (fw[k] == 8'h65) || (fw[k] == 8'h66) || (fw[k] == 8'h67) ||
+                        (fw[k] == 8'hF0) || (fw[k] == 8'hF2) || (fw[k] == 8'hF3) || (fw[k] == 8'h0F)) ||
+             (fpx[k] && (is66(fw[k]) != (fw[k] == 8'h66) || is67(fw[k]) != (fw[k] == 8'h67) ||
+                         is0f(fw[k]) != (fw[k] == 8'h0F)))))
+          $fatal(1, "decode: predecode prefix flag of window byte %0d differs (%02x)", k, fw[k]);
+  // the per-byte form of the length flags is the direct one
+  always_ff @(posedge clk)
+    if (!rst)
+      for (int k = 1; k <= 12; k++)
+        if (k_en[k] != r_en[k] || k_bad[k] != r_bad[k] || k_xpt[k] != r_xpt[k] ||
+            k_pte[k] != ((cb_pt && r_eae[k]) || r_xpt[k]))
+          $fatal(1, "decode: per-byte length flags differ (k %0d eoff %0d: en %b/%b bad %b/%b xpt %b/%b pte %b)",
+                 k, eoff, k_en[k], r_en[k], k_bad[k], r_bad[k], k_xpt[k], r_xpt[k], k_pte[k]);
 `endif
   wire pt_end  = lsel(v_pte, lf);                        // instruction ends at a predicted-taken branch
 
@@ -637,15 +749,24 @@ module tetrium_decode (
   // bad prediction -> refetch at the current byte with prediction suppressed
   // (blocks relative to q[0]: cb + badblk)
   wire [1:0] bbi = {1'b0, cb} + badblk;
+  logic [2:0] d_be;
   always_ff @(posedge clk) begin
     if (rst) d_redir <= 1'b0;
     else     d_redir <= take && bad && !d_redir;
     d_redir_ip <= cur_ip;
-    // invalidate the BTB entry that made the bad prediction
-    d_btb_lin  <= {qlin[bbi], qe[bbi]};
-    d_bid      <= cb ? qbid[1] : qbid[0];
-    d_tbid     <= qbid[bbi];
+    // invalidate the BTB entry that made the bad prediction (its block's linear address
+    // is read by the registered id)
+    d_be       <= qe[bbi];
+    d_bid      <= cb_bid;
+    d_tbid_q   <= qbid[bbi];
   end
+  assign d_tbid    = d_tbid_q;
+`ifdef SIM
+  always_ff @(posedge clk)
+    if (!rst && cap && pt_end && (cross_pt ? 2'd1 : 2'd0) != lastblk)
+      $fatal(1, "decode: the predicted-taken block is not the block of the last byte");
+`endif
+  assign d_btb_lin = {blin_rd, d_be};
 
   // ------------------------------------------------------------ queue
 `ifdef SIM
@@ -662,12 +783,10 @@ module tetrium_decode (
     end
     for (int i = 0; i < 4; i++) begin
       if (wpos == 3'(i)) begin      // first free slot: written every cycle, counted only on push
-        qd[i] <= q_data; qs[i] <= q_s; qe[i] <= q_e; qpt[i] <= q_pt;
-        qptg[i] <= q_ptgt; qlin[i] <= q_lin; qip[i] <= q_ip; qpd[i] <= q_pd;
+        qd[i] <= q_data; qs[i] <= q_s; qe[i] <= q_e; qpt[i] <= q_pt; qpd[i] <= q_pd;
         qbid[i] <= q_bid;
       end else if (pop && i < 3) begin
-        qd[i] <= qd[i+1]; qs[i] <= qs[i+1]; qe[i] <= qe[i+1]; qpt[i] <= qpt[i+1];
-        qptg[i] <= qptg[i+1]; qlin[i] <= qlin[i+1]; qip[i] <= qip[i+1]; qpd[i] <= qpd[i+1];
+        qd[i] <= qd[i+1]; qs[i] <= qs[i+1]; qe[i] <= qe[i+1]; qpt[i] <= qpt[i+1]; qpd[i] <= qpd[i+1];
         qbid[i] <= qbid[i+1];
       end
     end
@@ -683,7 +802,6 @@ module tetrium_decode (
   end
 
   // ------------------------------------------------------------ registers
-  wire [1:0] ptblk = cross_pt ? 2'd1 : 2'd0;
 `ifndef DEC_LTREE
   wire [4:0] n_eoff_c = v_sk[len] ? v_nb[len] : v_na[len];
 `else
@@ -715,6 +833,44 @@ module tetrium_decode (
       for (int k = 1; k <= 11; k++) bv[k] = fw[k][j];
       n_skb[j] = lsel(bv, lf);
     end
+  // next position state (no flush / inject), for both outcomes of hold_a
+  logic [4:0] s_eoff_h, s_eoff_n;
+  logic       s_skip_h, s_skip_n, s_wait_h, s_wait_n;
+  always_comb begin
+    logic [4:0] e; logic sk, wt, other;
+    e = eoff; sk = skip; wt = wait_s; other = 1'b1;
+    if (wait_s) begin
+      // waiting for the start offset of block cb (becomes q[0] after a pop)
+      if (blkv)                         begin e = {2'b0, cb ? qs[1] : qs[0]}; wt = 1'b0; end
+      else if (q_push && wpos == 3'd0)  begin e = {2'b0, q_s}; wt = 1'b0; end
+      else                                    e = 5'd0;
+    end else if (big) begin
+      e = eoff - 5'd8;                                     // pop only
+    end else if (skip) begin
+      // block cb's predicted branch was consumed: continue at the next block
+      sk = 1'b0;
+      if (nbv) e = {2'b01, nb_s};
+      else begin e = 5'd8; wt = 1'b1; end
+    end else if (cnt == 3'd0) begin
+      e = {2'b0, q_s};                                    // first block arrives
+    end else other = 1'b0;
+    // consumed (prefix or issued instruction): after a predicted-taken branch the
+    // target block (or wait for it); a branch that ended in block cb+1 skips the
+    // rest of that block; else the next byte (may be >= 8: pop next cycle)
+    s_eoff_h = other ? e  : n_eoff_h;  s_eoff_n = other ? e  : n_eoff_n;
+    s_skip_h = other ? sk : n_skip_h;  s_skip_n = other ? sk : n_skip_n;
+    s_wait_h = other ? wt : n_wait_h;  s_wait_n = other ? wt : n_wait_n;
+  end
+  // prefix state after a capture / a consumed prefix, for both outcomes of hold_a
+  wire       skq_c = lsel(v_sk, lf),  skq_p = use_pfx && v_sk[1];
+  // (use_pfx: f0 is a prefix / escape in the primary page, so the bit tests are exact)
+  wire       eos_c = cs_d ^ lsel(v_k66, lf), eos_p = cs_d ^ (pfx_os || (use_pfx && (is66(f0) || v_k66[1])));
+  wire       eas_c = cs_d ^ lsel(v_k67, lf), eas_p = cs_d ^ (pfx_as || (use_pfx && (is67(f0) || v_k67[1])));
+  wire       p0f_c = lsel(v_k0f, lf),  p0f_p = pfx_0f || (use_pfx && (is0f(f0) || v_k0f[1]));
+  wire       skq_h = cap_h ? skq_c : skq_p, skq_n = cap_nh ? skq_c : skq_p;
+  wire       eos_h = cap_h ? eos_c : eos_p, eos_n = cap_nh ? eos_c : eos_p;
+  wire       eas_h = cap_h ? eas_c : eas_p, eas_n = cap_nh ? eas_c : eas_p;
+  wire       p0f_h = cap_h ? p0f_c : p0f_p, p0f_n = cap_nh ? p0f_c : p0f_p;
   // IP of the prefixes: a prefix skipped behind the instruction caught last cycle
   // starts where that instruction (still in IR) ends
   wire [31:0] pfx_ip_e = (skq && !(pr_any && !iss_q)) ? nx_ip : pfx_ip;
@@ -742,45 +898,26 @@ module tetrium_decode (
         end
       end else begin
         // positions relative to q[0]; after a pop the current block becomes q[0]
-        if (wait_s) begin
-          // waiting for the start offset of block cb (becomes q[0] after a pop)
-          if (blkv)                         begin eoff <= {2'b0, cb ? qs[1] : qs[0]}; wait_s <= 1'b0; end
-          else if (q_push && wpos == 3'd0)  begin eoff <= {2'b0, q_s}; wait_s <= 1'b0; end
-          else                                    eoff <= 5'd0;
-        end else if (big) begin
-          eoff <= eoff - 5'd8;                                 // pop only
-        end else if (skip) begin
-          // block cb's predicted branch was consumed: continue at the next block
-          skip <= 1'b0;
-          if (nbv) eoff <= {2'b01, nb_s};
-          else begin eoff <= 5'd8; wait_s <= 1'b1; end
-        end else if (cnt == 3'd0) begin
-          eoff <= {2'b0, q_s};                                // first block arrives
-        end else begin
-          // consumed (prefix or issued instruction): after a predicted-taken branch the
-          // target block (or wait for it); a branch that ended in block cb+1 skips the
-          // rest of that block; else the next byte (may be >= 8: pop next cycle).
-          // Both outcomes of hold_a are formed first; hold_a (late) selects.
-          eoff   <= hold_a ? n_eoff_h : n_eoff_n;
-          skip   <= hold_a ? n_skip_h : n_skip_n;
-          wait_s <= hold_a ? n_wait_h : n_wait_n;
-        end
+        // (both outcomes of hold_a are formed first; hold_a, the latest, selects last)
+        eoff   <= hold_a_l ? s_eoff_h : s_eoff_n;
+        skip   <= hold_a_l ? s_skip_h : s_skip_n;
+        wait_s <= hold_a_l ? s_wait_h : s_wait_n;
         // prefixes
         pfx_ip  <= pfx_any ? pfx_ip_e : cur_ip;
         iss_q   <= cap;
-        skq     <= cap ? lsel(v_sk, lf) : (use_pfx && v_sk[1]);
+        skq     <= hold_a_l ? skq_h : skq_n;
         sk_b    <= n_skb;
         pr_any  <= pfx_any  || use_pfx;
         pr_sv   <= pfx_sv   || (use_pfx && (f0 == 8'h26 || f0 == 8'h2E || f0 == 8'h36 || f0 == 8'h3E ||
                                             f0 == 8'h64 || f0 == 8'h65));
         pr_os   <= pfx_os   || (use_pfx && f0 == 8'h66);
         pr_as   <= pfx_as   || (use_pfx && f0 == 8'h67);
-        // (cap selects last: it is the latest signal here)
-        eo_os   <= cs_d ^ (cap ? lsel(v_k66, lf) : (pfx_os || (use_pfx && (f0 == 8'h66 || v_k66[1]))));
-        eo_as   <= cs_d ^ (cap ? lsel(v_k67, lf) : (pfx_as || (use_pfx && (f0 == 8'h67 || v_k67[1]))));
+        // (hold_a selects last: it is the latest signal here)
+        eo_os   <= hold_a_l ? eos_h : eos_n;
+        eo_as   <= hold_a_l ? eas_h : eas_n;
         pr_lock <= pfx_lock || (use_pfx && f0 == 8'hF0);
         // (the 0F state feeds the 16 length computations: kept a plain register, like eo_*)
-        pr_0f   <= cap ? lsel(v_k0f, lf) : (pfx_0f || (use_pfx && (f0 == 8'h0F || v_k0f[1])));
+        pr_0f   <= hold_a_l ? p0f_h : p0f_n;
         pr_rep  <= (use_pfx && f0 == 8'hF2) ? 2'b10 : (use_pfx && f0 == 8'hF3) ? 2'b11 : pfx_rep;
         pr_s    <= pfx_s;
         if (use_pfx)
@@ -849,7 +986,7 @@ module tetrium_decode (
             c_dss      <= dss;
             c_sreg     <= sreg;
             c_pt       <= ir_pt;
-            c_ptgt     <= ir_ptgt;
+            c_ptgt     <= bpt_rd;              // (the block of the last byte: the predicted one when ir_pt)
             c_bid      <= ir_bid;
             c_inj      <= 1'b0;
             c_srdm     <= 6'b000000;
@@ -872,6 +1009,20 @@ module tetrium_decode (
       end
     end
   end
+  // ------------------------------------------------------------ dispatch table read (D1)
+  wire [7:0] f1    = fw[1];
+  wire       grp1  = pg1 ? (f0 == 8'h00 || f0 == 8'h01 || f0 == 8'hBA) : (f0[7:4] == 4'hF && f0[2:1] == 2'b11);
+  wire [2:0] gsel1 = pg1 ? ((f0 == 8'h00) ? 3'd4 : (f0 == 8'h01) ? 3'd5 : 3'd6) : {1'b0, f0[3], f0[0]};
+  wire       m3_1  = (f1[7:6] == 2'd3);
+  // x87 (HAS_FPU, CR0.EM = TS = 0): a memory form {op[2:0], reg} at 0F (E0 + op[2:0] * 4 + reg / 2)
+  // with mod3 = reg[0]; the register forms at 0F 38, FNSTSW AX (DF E0) at 0F 38 mod3; a real
+  // 0F 38 / E0-FF reads 0F 3F (#UD), as 0F 40-7F does
+  wire       esc1  = HAS_FPU && !pg1 && (f0[7:3] == 5'b11011) && !fpnm;
+  wire       ud1   = pg1 && (f0[7:6] == 2'b01 || f0[7:5] == 3'b111 || f0 == 8'h38);
+  wire [9:0] da10  = grp1 ? {3'b101, gsel1, f1[5:3], m3_1} :
+                     esc1 ? (m3_1 ? {1'b1, 8'h38, (f0[2:0] == 3'd7) && (f1 == 8'hE0)} : {1'b1, 3'b111, f0[2:0], f1[5:3]}) :
+                     ud1 ? {1'b1, 8'h3F, m3_1} : {pg1, f0, m3_1};
+  always_ff @(posedge clk) if (ir_den) dtab <= disp_tab({pm, da10});
   // ------------------------------------------------------------ IR (D1 -> D2)
   always_ff @(posedge clk) begin
     if (rst || kill_a || inject) ir_v <= 1'b0;
@@ -895,7 +1046,6 @@ module tetrium_decode (
       ir_cbip    <= cb_ip;
       ir_iend    <= iend;
       ir_pt      <= pt_end;
-      ir_ptgt    <= qptg[{1'b0, cb} + ptblk];
       ir_bid     <= qbid[{1'b0, cb} + lastblk];
     end
   end

@@ -94,8 +94,11 @@ static std::vector<std::pair<uint16_t, uint8_t>> io_log;
 static std::deque<std::pair<uint16_t, uint8_t>> dut_o, ref_o;
 static bool ref_a20 = true;           // the model's A20 gate (port 92h bit 1)
 // Wishbone data width of the build (make sim BW=64 passes -DBUS_DW to both)
+#ifndef HAS_FPU                                  // x87 FPU (TetriumDX): the model is an i486DX
+#define HAS_FPU 1
+#endif
 #ifndef CPU_SIG                                  // processor configuration (tetrium_cfg.svh)
-#define CPU_SIG 0x422
+#define CPU_SIG (HAS_FPU ? 0x480 : 0x45B)
 #endif
 #ifndef HAS_CPUID
 #define HAS_CPUID 1
@@ -200,6 +203,13 @@ struct Sim {
     long nmi_per = 0, n_nmi = 0;                   // LOCKNMI=N: an NMI edge every N cycles (lockstep)
     bool nmi_seen = false, nmi_new = false;        // an NMI taken (new: this cycle, after its retire)
     uint32_t nmi_ecx = 0, inta_ecx = 0;            // ECX when NMI / INTR was taken (a REP left there)
+    // the board's x87 error logic (HAS_FPU): FERR# rising -> IRQ 13 (vector 75h, below the periodic
+    // IRQ 0 at vector 8), OUT F0h clears it and sets the IGNNE# latch while FERR# is up, which
+    // inactive FERR# clears (86Box cpu_write port F0h, x87_ferr_clear)
+    bool per_p = false, i13_p = false, fe_q = false, ign = false;
+    bool fb_q = false;                             // x87 unit busy in the last cycle (fpu_busy)
+    int inta_v = 8;                                // the vector of the INTA cycle in flight
+    uint32_t fe_n = 0;                             // FERR# assertions (rising edges)
     int a20m = 1;           // A20 masked: 20-bit address wrap for the real-mode tests
     // lockstep: stores leaving W (program order, byte granular), INTA since the last retire
     bool lock = false, inta_seen = false;
@@ -228,8 +238,11 @@ struct Sim {
         for (int c = 0; c < 3; c++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
         top->rst = 0;
         cyc = 0; irq_next = irq_per; n_inta = 0;
+        per_p = i13_p = fe_q = ign = fb_q = false; fe_n = 0; top->ignne = 0;
     }
     // one clock cycle including the memory model
+    // the x87 unit is running, or ended last cycle (FERR# for what it raised follows a cycle later)
+    bool fpu_busy() const { return top->dbg_fpu_busy || fb_q; }
     void tick() {
         top->clk = 0; top->eval();
         top->wb_ack = 0;
@@ -268,6 +281,7 @@ struct Sim {
                             if (le9 && port == 0xE9) { putchar(r.dat[b]); fflush(stdout); }
                             // port 92h (PS/2 system control A): bit 1 = A20 enabled
                             if (port == 0x92) top->a20m = !(r.dat[b] & 2);
+                            if (port == 0xF0) { i13_p = false; if (fe_q) ign = true; }
                         }
                 if (r.we && io_rec)                      // (-rom: byte OUTs, lowest selected lane)
                     for (int b = 0; b < BB; b++)
@@ -278,7 +292,7 @@ struct Sim {
                             break;
                         }
             }
-            else d[0] = 8;
+            else d[0] = (uint8_t)inta_v;
             bus_set(top, d);
             static const bool btrace = getenv("BUSTRACE") != nullptr;
             if (btrace) {
@@ -289,11 +303,17 @@ struct Sim {
         }
         { bool sv; uint32_t sl = 0; dma.tick(mem, sv, sl); top->snoop_v = sv; if (sv) top->snoop_line = sl; }
         top->wb_stall = bus.rnd ? ((bus.rnd32() & 7) == 0) : 0;
-        if (irq_per && !top->intr && cyc >= irq_next) top->intr = 1;
+        if (irq_per && !per_p && cyc >= irq_next) per_p = true;
+        top->intr = per_p || i13_p;
+        top->ignne = ign;
         if (nmi_per) top->nmi = cyc >= nmi_per && (cyc % nmi_per) < 2;      // (from the first period on)
         top->eval();
         if (top->wb_cyc && top->wb_stb && !top->wb_stall) {
-            if (top->wb_tga == 2) { top->intr = 0; irq_next = cyc + irq_per; n_inta++; inta_seen = true; inta_ecx = top->dbg_gpr[1]; }
+            if (top->wb_tga == 2) {
+                if (per_p || !i13_p) { per_p = false; irq_next = cyc + irq_per; inta_v = 8; }
+                else { i13_p = false; inta_v = 0x75; }
+                top->intr = 0; n_inta++; inta_seen = true; inta_ecx = top->dbg_gpr[1];
+            }
             long t = cyc + (bus.rnd ? 1 + (bus.rnd32() % 4) : bus.lat);
             if (t <= bus.last_ack) t = bus.last_ack + 1;
             bus.last_ack = t;
@@ -318,8 +338,12 @@ struct Sim {
             for (int k = 0; k < 4; k++)
                 if ((((uint32_t)top->dbg_pw_adr << 2) + k) < (1u << 24))
                     dq.push_back({((uint32_t)top->dbg_pw_adr << 2) + k, (uint8_t)(top->dbg_pw_dat >> (8 * k))});
+        fb_q = top->dbg_fpu_busy;
         top->clk = 1; top->eval();
         if (top->dbg_nmi_ack) { nmi_new = true; n_nmi++; nmi_ecx = top->dbg_gpr[1]; }
+        if (top->ferr && !fe_q) { fe_n++; i13_p = true; }
+        if (!top->ferr) ign = false;
+        fe_q = top->ferr;
 #ifdef TRACE
         if (tfp && tglob >= tstart && tglob < tstart + tlen) tfp->dump((uint64_t)(tglob * 2));
         tglob++;
@@ -379,7 +403,7 @@ static void run_t386(Sim &S, const std::string &fn, int verbose, int maxn, int s
         printf("%s LOADERR\n", name.c_str()); if (f) fclose(f); return;
     }
     static bool inited = false;
-    if (!inited) { if (ref_init(16384, nullptr)) { printf("%s REFERR\n", name.c_str()); fclose(f); return; } inited = true; }
+    if (!inited) { ref_set_fpu(HAS_FPU); if (ref_init(16384, nullptr)) { printf("%s REFERR\n", name.c_str()); fclose(f); return; } inited = true; }
     uint8_t *rram = ref_ram();
     int pass = 0, refok = 0, cnt = 0, first = -1, shown = 0;
     long cyc_sum = 0;
@@ -559,6 +583,78 @@ static void run_bench(Sim &S, const std::string &fn, int lat, int check, long ir
 }
 
 // ------------------------------------------------------------------ lockstep vs 86Box (tb/x86ref)
+// x87: the instruction at 'p' is a transcendental (D9 F0-F3, F9, FB, FE, FF): its results come
+// from the FPU's own algorithm (<= 1 ulp from 86Box's float128 polynomials) and are compared
+// with a tolerance, C1 masked; the DUT's values are then copied into the model
+static bool x87_trans(const uint8_t *p) {
+    int i = 0;
+    while (i < 14 && (p[i] == 0x26 || p[i] == 0x2E || p[i] == 0x36 || p[i] == 0x3E || p[i] == 0x64 ||
+                      p[i] == 0x65 || p[i] == 0x66 || p[i] == 0x67 || p[i] == 0xF0 || p[i] == 0xF2 || p[i] == 0xF3)) i++;
+    if (p[i] != 0xD9) return false;
+    uint8_t m = p[i + 1];
+    return (m >= 0xF0 && m <= 0xF3) || m == 0xF9 || m == 0xFB || m == 0xFE || m == 0xFF;
+}
+static const int X87_ULP = 1;      // tolerance of transcendental results (units in the last place)
+// 80-bit values within 'ulp' of each other (same sign; the significand may carry into the exponent)
+static bool x87_near(uint16_t se0, uint64_t s0, uint16_t se1, uint64_t s1, int ulp) {
+    if (se0 == se1 && s0 == s1) return true;
+    if ((se0 ^ se1) & 0x8000) return false;
+    // as 79-bit magnitudes: exponent above the significand without its explicit bit
+    unsigned __int128 a = ((unsigned __int128)(se0 & 0x7FFF) << 63) | (s0 & 0x7FFFFFFFFFFFFFFFull);
+    unsigned __int128 b = ((unsigned __int128)(se1 & 0x7FFF) << 63) | (s1 & 0x7FFFFFFFFFFFFFFFull);
+    if (((s0 >> 63) != (s1 >> 63)) || !(s0 >> 63)) return false;   // (normals only)
+    return (a > b ? a - b : b - a) <= (unsigned __int128)ulp;
+}
+// compare the DUT's x87 state 'd' with the model's 'm': control / status / tag (empty bits) /
+// TOP / registers by stack position / last instruction and operand pointers / FERR#.
+// 'trans': the transcendental tolerance (the DUT's results then go into the model, and the contents of
+// the registers it left empty)
+static int x87_diff(const ref_fpu_t &d, const ref_fpu_t &m, bool trans, char *buf, int bl, int sz) {
+    const uint16_t swm = trans ? 0xFDFF : 0xFFFF;          // (C1 = bit 9)
+    if ((d.cwd ^ m.cwd) & 0x1F3F) bl += snprintf(buf + bl, sz - bl, " fcw=%04x/%04x", d.cwd, m.cwd);
+    if ((d.swd ^ m.swd) & swm) bl += snprintf(buf + bl, sz - bl, " fsw=%04x/%04x", d.swd, m.swd);
+    for (int r = 0; r < 8; r++) {                          // r = physical register (R0-R7)
+        const bool de = ((d.tag >> (2 * r)) & 3) == 3, me = ((m.tag >> (2 * r)) & 3) == 3;
+        if (de != me) { bl += snprintf(buf + bl, sz - bl, " R%d.empty=%d/%d", r, de, me); continue; }
+        if (d.st_se[r] == m.st_se[r] && d.st_sig[r] == m.st_sig[r]) continue;
+        if (me) {                                          // (an empty register: what a transcendental
+            if (trans) ref_set_fpu_st(r, d.st_se[r], d.st_sig[r]);   //  leaves in one it pops is its own
+            continue;                                      //  algorithm's, FPATAN's swap; FLDENV may tag it valid)
+        }
+        if (trans && x87_near(d.st_se[r], d.st_sig[r], m.st_se[r], m.st_sig[r], X87_ULP)) {
+            ref_set_fpu_st(r, d.st_se[r], d.st_sig[r]);
+            continue;
+        }
+        bl += snprintf(buf + bl, sz - bl, " ST%d=%04x:%016llx/%04x:%016llx", (r - m.tos) & 7, d.st_se[r],
+                       (unsigned long long)d.st_sig[r], m.st_se[r], (unsigned long long)m.st_sig[r]);
+    }
+    if (trans) ref_set_fpu_sw(0x0200, d.swd);
+    if ((d.fop ^ m.fop) & 0x7FF || d.fip != m.fip || d.fcs != m.fcs)
+        bl += snprintf(buf + bl, sz - bl, " fip=%04x:%08x,%03x/%04x:%08x,%03x", d.fcs, d.fip, d.fop & 0x7FF, m.fcs, m.fip, m.fop & 0x7FF);
+    if (d.fdp != m.fdp || d.fds != m.fds)
+        bl += snprintf(buf + bl, sz - bl, " fdp=%04x:%08x/%04x:%08x", d.fds, d.fdp, m.fds, m.fdp);
+    if (d.ferr != m.ferr) bl += snprintf(buf + bl, sz - bl, " ferr=%d/%d", d.ferr, m.ferr);
+    if (d.ferr_n != m.ferr_n) bl += snprintf(buf + bl, sz - bl, " ferr_asserted=%u/%u", d.ferr_n, m.ferr_n);
+    return bl;
+}
+#if HAS_FPU
+// the DUT's x87 state from the core's debug ports (phase 3: dbg_fpu_* in tetrium_core)
+static void dut_fpu(const Vtetrium_core *t, ref_fpu_t &d) {
+    memset(&d, 0, sizeof d);
+    d.cwd = t->dbg_fpu_cw; d.swd = t->dbg_fpu_sw; d.tag = t->dbg_fpu_tag; d.fop = t->dbg_fpu_fop;
+    d.fip = t->dbg_fpu_fip; d.fdp = t->dbg_fpu_fdp; d.fcs = t->dbg_fpu_fcs; d.fds = t->dbg_fpu_fds;
+    d.tos = (d.swd >> 11) & 7;
+    for (int r = 0; r < 8; r++) {                          // dbg_fpu_st: R0-R7, 80 bits each
+        const int b = r * 80;
+        uint64_t sig = 0;
+        for (int k = 0; k < 64; k++) sig |= (uint64_t)((t->dbg_fpu_st[(b + k) >> 5] >> ((b + k) & 31)) & 1) << k;
+        uint16_t se = 0;
+        for (int k = 0; k < 16; k++) se |= (uint16_t)((t->dbg_fpu_st[(b + 64 + k) >> 5] >> ((b + 64 + k) & 31)) & 1) << k;
+        d.st_sig[r] = sig; d.st_se[r] = se;
+    }
+    d.ferr = t->ferr;
+}
+#endif
 // EFLAGS bits the instruction at 'p' leaves undefined (compared masked, then copied
 // from the DUT into the model so they cannot propagate)
 static uint32_t undef_flags(const uint8_t *p) {
@@ -774,6 +870,7 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                 // (any byte of the OUT: a word / dword at 91h writes 92h too)
                 if ((uint16_t)(port + i) == 0x92) { ref_a20 = (val >> (8 * i)) & 2; ref_set_a20(ref_a20); }
             } } };
+        ref_set_fpu(HAS_FPU);
         if (ref_init(16384, &lio)) { printf("%s REFERR\n", name.c_str()); return; }
         ref_config(CPU_SIG, HAS_CPUID, 1);
         inited = true;
@@ -850,6 +947,7 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
     uint32_t smc_pcs = ~0u, smc_peip = 0;
     bool a20stop = false;          // stopped at A20 masked in protected mode (see below)
     bool shut_done = false;
+    long shut_ins = -1;                        // instructions retired at the last shutdown
     uint32_t dip_last = 0;
     // a delivery the DUT follows with a debug trap (data breakpoint / T bit): the model ran
     // both in one step; the DUT's #DB retire is then compared without stepping
@@ -861,11 +959,37 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
     static const char *SN[6] = {"es", "cs", "ss", "ds", "fs", "gs"};
     int idle = 0;
     long last_ret = 0;
+#if HAS_FPU
+    bool fp_pend = false, fp_tr = false;          // x87 compare deferred while the unit runs
+    static const bool fpser = Verilated::commandArgsPlusMatch("fpser")[0] != 0;
+    ref_fpu_t fp_m;
+    long fp_ins = 0;
+    uint8_t fp_ib[8];
+#endif
     while (S.cyc < maxcyc && !done) {
         // (an NMI taken at the end of the instruction retired in the same cycle (an INT n
         // delivery's, say): its own delivery is the next injected retire)
         if (S.nmi_new) { S.nmi_seen = true; S.nmi_new = false; }
         S.tick();
+#if HAS_FPU
+        // (a deferred x87 compare once halted; else at the first retire with the unit idle, see there:
+        //  the unit may finish a buffered instruction in the cycle it retires.  A transcendental's: in
+        //  the unit's second idle cycle (registers and FERR# final; +fpser, the -k default: no x87
+        //  instruction issued after it until then), so its result goes into the model before an
+        //  instruction uses it, which could magnify the 1 ulp)
+        if (fp_pend && !S.fpu_busy() && ((fp_tr && fpser) || S.top->halted)) {
+            fp_pend = false;
+            ref_fpu_t df;
+            char xb[600]; xb[0] = 0;
+            dut_fpu(S.top, df); df.ferr_n = S.fe_n;
+            if (x87_diff(df, fp_m, fp_tr, xb, 0, sizeof(xb))) {
+                nmis++;
+                if (!first[0])
+                    snprintf(first, sizeof(first), "insn %ld [%02x %02x %02x %02x %02x %02x %02x %02x] (x87 state once the unit was idle)%.400s",
+                             fp_ins, fp_ib[0], fp_ib[1], fp_ib[2], fp_ib[3], fp_ib[4], fp_ib[5], fp_ib[6], fp_ib[7], xb);
+            }
+        }
+#endif
         // a hang: nothing retired for 200k cycles (not halted); a REP string instruction's
         // progress (ECX / ESI / EDI changing) counts too: with CR0.CD = 1 and slow bus cycles a
         // long one takes longer than that
@@ -927,7 +1051,7 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                 // external interrupt (possibly inside a REP string instruction: CX left = DUT's)
                 S.inta_seen = false;
                 ref_step_rep_partial(S.inta_ecx);
-                ref_interrupt(8);
+                ref_interrupt(S.inta_v);
                 if (S.top->dbg_ret_dbt) { model_ahead = true; skip = true; }
             } else if (!inj && ((pre.eflags & 0x100) || S.top->dbg_ret_dbt)) {
                 // (single step, a data breakpoint)
@@ -1044,6 +1168,23 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                 }
                 if ((S.top->dbg_cr0 ^ post.creg0) & 0xE005002F)
                     bl += snprintf(buf + bl, sizeof(buf) - bl, " cr0=%08x/%08x", (uint32_t)S.top->dbg_cr0, post.creg0);
+#if HAS_FPU
+                {   // x87: final at a retire unless the unit still runs an instruction (early
+                    // completion, the buffer): then compared at the first retire with the unit idle
+                    // (or once halted), against the reference after that retire
+                    ref_fpu_t df;
+                    ref_get_fpu(&fp_m);
+                    fp_tr = (fp_pend && fp_tr) || (!inj && x87_trans(ib));   // (any transcendental since the last compare)
+                    if (S.fpu_busy()) {
+                        fp_pend = true; fp_ins = ins;
+                        memcpy(fp_ib, ib, 8);
+                    } else {
+                        fp_pend = false;
+                        dut_fpu(S.top, df); df.ferr_n = S.fe_n;
+                        bl = x87_diff(df, fp_m, fp_tr, buf, bl, sizeof(buf));
+                    }
+                }
+#endif
                 // (with AC, ID, RF)
                 uint32_t fm = 0x257FD5 & ~um;
                 uint32_t mdr[8];
@@ -1067,8 +1208,17 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                         // after the code) the model has not fetched from yet (an interrupt came first,
                         // or the prefetch ran past the instruction's page): the PTE as the model has it
                         // with A set; the model takes it over (it would set A itself later)
+                        // (any page tables: the PTE of the page of the instruction or the next one)
+                        auto cpte = [&](uint32_t a) {
+                            if (!(pre.creg0 >> 31)) return false;
+                            const uint32_t l[2] = {pre.seg[REF_CS].base + pre.eip, post.seg[REF_CS].base + post.eip};
+                            for (uint32_t x : l)
+                                for (uint32_t pg = x >> 12; pg <= (x >> 12) + 1; pg++)
+                                    if ((a & ~3u) == rst_pte(pre.creg3, pg & 0xFFFFF)) return true;
+                            return false;
+                        };
                         if (((rpg && d.first >= 0x8E000 + 0x10 * 4 && d.first < 0x8E000 + 0x21 * 4) ||
-                             (rst && d.first >= cpte_lo && d.first < cpte_hi)) &&
+                             (rst && d.first >= cpte_lo && d.first < cpte_hi) || cpte(d.first)) &&
                             d.second == (rram[d.first] | ((d.first & 3) ? 0 : 0x20))) {
                             rram[d.first] = d.second; S.dq.pop_front(); continue;
                         }
@@ -1177,14 +1327,22 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
             // stores of the delivery attempts are checked by the final memory image
             if (S.top->shutdown && !shut_done) {
                 shut_done = true;
-                int r = ref_step();
+                // (an NMI / INTR taken and not yet given to the model: the shutdown is its
+                //  delivery's; else the faulting instruction's)
+                int r;
+                if (S.nmi_seen)       { S.nmi_seen = false;  ref_step_rep_partial(S.nmi_ecx);  r = ref_deliver_step(1); }
+                else if (S.inta_seen) { S.inta_seen = false; ref_step_rep_partial(S.inta_ecx); r = ref_deliver_step(0); }
+                else                  r = ref_step();
                 ref_wlog_clear();
                 S.dq.clear();
                 rq.clear();
                 if (!(r & REF_STEP_RESET)) {
                     if (!nmis) snprintf(first, sizeof first, "shutdown at %08x: the model did not shut down", dip_last);
                     nmis++;
+                } else if (ins == shut_ins) {
+                    done = true;       // (an NMI / INTR left it and its delivery shut down again: in both, for good)
                 }
+                shut_ins = ins;
             }
             // (with LOCKNMI an NMI wakes a HLT, with -i INTR (IF set): done once halted for two
             //  NMI / INTR periods)
@@ -1253,7 +1411,16 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
 }
 
 int main(int argc, char **argv) {
-    Verilated::commandArgs(argc, argv);
+    // (lockstep: +fpser unless +nofpser, see tetrium_exec fp_trq)
+    std::vector<char *> av(argv, argv + argc);
+    static char fpser_arg[] = "+fpser";
+    bool lk = false, nofs = false;
+    for (int i = 1; i < argc; i++) {
+        lk |= !strcmp(argv[i], "-k") || !strcmp(argv[i], "-kr") || !strcmp(argv[i], "-ks") || !strcmp(argv[i], "-rom");
+        nofs |= !strcmp(argv[i], "+nofpser");
+    }
+    if (lk && !nofs) av.push_back(fpser_arg);
+    Verilated::commandArgs((int)av.size(), av.data());
 #ifdef UCOV
     atexit(ucov_dump);                   // (also $fatal / exit paths)
     signal(SIGTERM, ucov_sig); signal(SIGINT, ucov_sig);

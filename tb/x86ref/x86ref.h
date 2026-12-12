@@ -51,6 +51,33 @@ typedef struct {
     void     (*out)(uint16_t port, int size, uint32_t val);
 } ref_io_t;
 
+/* x87 state of the i486DX model (86Box's softfloat FPU).  st_sig / st_se are the physical
+   registers R0-R7 (ST(i) = R[(tos + i) & 7]); swd carries TOP; tag is 86Box's 2-bit tag word */
+typedef struct {
+    uint16_t cwd, swd, tag, fop;
+    uint32_t fip, fdp;
+    uint16_t fcs, fds;
+    uint64_t st_sig[8];
+    uint16_t st_se[8];
+    uint8_t  tos;
+    uint8_t  ferr;      /* FERR# (86Box fpu_ferr) */
+    uint8_t  ignne;     /* the board's IGNNE# latch (set by OUT F0h while FERR# is up) */
+    uint8_t  irq13;     /* IRQ13 as raised / cleared by the model (FERR#, OUT F0h) */
+    uint32_t ferr_n;    /* FERR# assertions so far (IRQ13 raised: x87_ferr_assert) */
+} ref_fpu_t;
+
+/* before ref_init: 1 = i486DX with the internal FPU (softfloat x87), 0 = i486SX (default) */
+void     ref_set_fpu(int on);
+int      ref_has_fpu(void);
+void     ref_get_fpu(ref_fpu_t *f);
+/* the testbench takes over a result compared with a tolerance (transcendentals): physical
+   register 'phys', and the status word bits in 'mask' (TOP excluded) */
+void     ref_set_fpu_st(int phys, uint16_t se, uint64_t sig);
+void     ref_set_fpu_sw(uint16_t mask, uint16_t val);
+/* load the whole x87 state (unit tests): cwd, swd (TOP from tos), registers, pointers;
+   'tag' gives only the empty registers (tag 3), the others are tagged from their contents */
+void     ref_put_fpu(const ref_fpu_t *f);
+
 int      ref_init(uint32_t mem_kb, const ref_io_t *io);      /* 0 = ok */
 void     ref_reset(void);                                    /* CPU hard reset */
 /* the processor: reset EDX (signature), CPUID present (returns sig, EDX features 0),
@@ -90,6 +117,7 @@ uint64_t ref_cycles(void);   /* 86Box's i486 clock count (its tsc) so far */
 int      ref_step_rep_partial(uint32_t remaining);
 /* deliver an external (INTR) interrupt / an NMI at the current boundary */
 void     ref_interrupt(int vector);
+int      ref_deliver_step(int nmi);   /* NMI / INTR delivery where the DUT shut down: as ref_step */
 int      ref_nmi(void);     /* 0: the model had NMI blocked (no IRET since the last one) */
 /* 1: a triple fault holds the state from before the instruction (shutdown) instead of the reset */
 void     ref_hold_shutdown(int on);

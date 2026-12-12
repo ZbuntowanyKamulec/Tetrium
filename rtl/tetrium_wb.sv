@@ -46,16 +46,14 @@ module tetrium_wb #(
     output logic [31:2] w_a1,
     output logic [3:0]  w_be0,
     output logic [3:0]  w_be1,        // zero unless the store has a second word
-    output logic [31:0] w_d0,
-    output logic [31:0] w_d1,
+    output logic [31:0] w_d,          // data in its byte lanes (both words: bytes outside the enables are don't-care)
     // ... and of the store that was in W in the previous cycle (registered)
     output logic        l_st_v,
     output logic [31:2] l_a0,
     output logic [31:2] l_a1,
     output logic [3:0]  l_be0,
     output logic [3:0]  l_be1,
-    output logic [31:0] l_d0,
-    output logic [31:0] l_d1,
+    output logic [31:0] l_d,
     // store buffer head (to BIU)
     output logic        sb_v,
     output logic [31:2] sb_adr,
@@ -72,13 +70,13 @@ module tetrium_wb #(
   wire        two  = w_two;
   wire [3:0]  bm   = (w_sz == 2'd0) ? 4'b0001 : (w_sz == 2'd1) ? 4'b0011 : 4'b1111;
   wire [7:0]  be8  = w_nowr ? 8'h00 : 8'({4'b0000, bm} << w_lin[1:0]);
-  wire [63:0] d64  = 64'({32'h0, w_data} << {w_lin[1:0], 3'b000});
+  // the data rotated to the byte lanes of its address: right for both words under their enables
+  wire [31:0] drot = 32'({w_data, w_data} >> {~w_lin[1:0] + 2'd1, 3'b000});
   assign w_a0  = w_lin[31:2];
   assign w_a1  = w_lin4;
   assign w_be0 = be8[3:0];
   assign w_be1 = be8[7:4];
-  assign w_d0  = d64[31:0];
-  assign w_d1  = d64[63:32];
+  assign w_d   = drot;
   wire [1:0]  mt0  = mtype(w_a0);
   wire [1:0]  mt1  = mtype(w_a1);
   wire        mrg0 = |mt0;
@@ -105,11 +103,12 @@ module tetrium_wb #(
   wire hi_o  = two && w_skip0 && !sk1;          // only the second word
   wire [31:2] e0_a  = hi_o ? w_a1  : w_a0;
   wire [3:0]  e0_be = hi_o ? w_be1 : w_be0;
-  wire [31:0] e0_d  = hi_o ? w_d1  : w_d0;
   wire merge = w_v && !nowr && !two && mrg0 && (cnt >= 2) && !t_nm && (t_a == w_a0);
   wire [1:0] need = merge ? 2'd0 : two_e ? 2'd2 : 2'd1;
-  // stall from the count only (keeps the merge compare off the stall network)
-  assign hold_w = w_v && ((cnt > (AW+1)'(SB_DEPTH - 2)) || ext_hold);
+  // stall from the count only (keeps the merge compare off the stall network); the
+  // count compare is registered (sbf = cnt > SB_DEPTH - 2, from the next count)
+  logic sbf;
+  assign hold_w = w_v && (sbf || ext_hold);
   wire acc = w_v && !hold_w;
   wire [1:0] npush = (acc && !nowr) ? need : 2'd0;
 
@@ -119,9 +118,9 @@ module tetrium_wb #(
   wire [3:0]  n0_be = merge ? (t_be | w_be0) : e0_be;
   logic [31:0] n0_d;
   always_comb
-    for (int b = 0; b < 4; b++) n0_d[b*8 +: 8] = (w_be0[b] || !merge) ? e0_d[b*8 +: 8] : t_d[b*8 +: 8];
+    for (int b = 0; b < 4; b++) n0_d[b*8 +: 8] = (w_be0[b] || !merge) ? w_d[b*8 +: 8] : t_d[b*8 +: 8];
   wire [EW-1:0] n0 = {e0_a, n0_be, n0_d};
-  wire [EW-1:0] n1 = {w_a1, w_be1, w_d1};
+  wire [EW-1:0] n1 = {w_a1, w_be1, w_d};
 
   logic [EW-1:0] bk_rd [2];
   generate
@@ -142,18 +141,20 @@ module tetrium_wb #(
   assign sb_be  = head[35:32];
   assign sb_dat = head[31:0];
 
+  wire [AW:0] cnt_n = cnt + (AW+1)'(npush) - (sb_pop ? 1'b1 : 1'b0);
   always_ff @(posedge clk) begin
     if (rst) begin
-      rp <= '0; wp <= '0; cnt <= '0;
+      rp <= '0; wp <= '0; cnt <= '0; sbf <= 1'b0;
     end else begin
       wp  <= wp + AW'(npush);
       if (sb_pop) rp <= rp + 1'b1;
-      cnt <= cnt + (AW+1)'(npush) - (sb_pop ? 1'b1 : 1'b0);
+      cnt <= cnt_n;
+      sbf <= cnt_n > (AW+1)'(SB_DEPTH - 2);
     end
     if (acc && !nowr) begin
       t_a  <= two_e ? w_a1 : e0_a;
       t_be <= two_e ? w_be1 : n0_be;
-      t_d  <= two_e ? w_d1 : n0_d;
+      t_d  <= two_e ? w_d : n0_d;
       t_nm <= (two_e || hi_o) ? !mrg1 : !mrg0;
     end
   end
@@ -172,6 +173,7 @@ module tetrium_wb #(
   always @(posedge clk) begin
     if (rst) begin sh_h = 0; sh_n = 0; end
     else begin
+      if (sbf != (cnt > (AW+1)'(SB_DEPTH - 2))) $fatal(1, "wb: registered nearly-full flag differs");
       if (cnt != (AW+1)'(sh_n) || cnt > (AW+1)'(SB_DEPTH))
         $fatal(1, "wb: store buffer count %0d, %0d entries queued (depth %0d)", cnt, sh_n, SB_DEPTH);
       if (sb_v && {sb_adr, sb_be, sb_dat} != {shq[shi(0)].a, shq[shi(0)].be, shq[shi(0)].d})
@@ -190,14 +192,14 @@ module tetrium_wb #(
             $fatal(1, "wb: merge into the head entry");
           t = shq[shi(sh_n - 1)];
           if (t.nm || t.a != w_a0 || !mrg0) $fatal(1, "wb: merge into a different word / a non-mergeable entry");
-          for (int b = 0; b < 4; b++) if (w_be0[b]) t.d[b*8 +: 8] = w_d0[b*8 +: 8];
+          for (int b = 0; b < 4; b++) if (w_be0[b]) t.d[b*8 +: 8] = w_d[b*8 +: 8];
           t.be = t.be | w_be0;
           shq[shi(sh_n - 1)] = t;
         end else begin
           sbe_t n;
-          n = {(hi_o ? !mrg1 : !mrg0), e0_a, e0_be, e0_d};
+          n = {(hi_o ? !mrg1 : !mrg0), e0_a, e0_be, w_d};
           shq[shi(sh_n)] = n; sh_n = sh_n + 1;
-          if (two_e) begin n = {!mrg1, w_a1, w_be1, w_d1}; shq[shi(sh_n)] = n; sh_n = sh_n + 1; end
+          if (two_e) begin n = {!mrg1, w_a1, w_be1, w_d}; shq[shi(sh_n)] = n; sh_n = sh_n + 1; end
         end
         if (sh_n > SHN) $fatal(1, "wb: store buffer check ring overflow");
       end
@@ -212,6 +214,6 @@ module tetrium_wb #(
     else     l_st_v <= w_v;
     l_a0 <= w_a0; l_a1 <= w_a1;
     l_be0 <= w_be0; l_be1 <= w_be1;
-    l_d0 <= w_d0; l_d1 <= w_d1;
+    l_d <= w_d;
   end
 endmodule

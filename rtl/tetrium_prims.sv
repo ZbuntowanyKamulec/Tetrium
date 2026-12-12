@@ -69,11 +69,37 @@ module tetrium_bram_be #(
 `endif
 endmodule
 
+// Simple dual-port block RAM as tetrium_bram, initialised from a hex file.
+module tetrium_bram_init #(
+    parameter int AW = 5,
+    parameter int DW = 80,
+    parameter FILE = "init.hex"
+) (
+    input  logic          clk,
+    input  logic [AW-1:0] raddr,
+    output logic [DW-1:0] rdata,
+    input  logic          we,
+    input  logic [AW-1:0] waddr,
+    input  logic [DW-1:0] wdata
+);
+`ifdef ALTERA
+  (* ramstyle = "M10K, no_rw_check" *) logic [DW-1:0] mem [0:(1<<AW)-1];
+`else
+  (* ram_style = "block" *) logic [DW-1:0] mem [0:(1<<AW)-1];
+`endif
+  initial $readmemh(FILE, mem);
+  always_ff @(posedge clk) begin
+    if (we) mem[waddr] <= wdata;
+    rdata <= mem[raddr];
+  end
+endmodule
+
 // Synchronous ROM with read enable, initialised from a hex file.
 module tetrium_rom #(
     parameter int AW = 10,
     parameter int DW = 64,
-    parameter FILE = "ucode_rom.hex"
+    parameter FILE = "ucode_rom.hex",
+    parameter int N = 1 << AW               // words (a depth below 2^AW: fewer block RAMs)
 ) (
     input  logic          clk,
     input  logic          re,
@@ -81,9 +107,9 @@ module tetrium_rom #(
     output logic [DW-1:0] q
 );
 `ifdef ALTERA
-  (* ramstyle = "M10K" *) logic [DW-1:0] mem [0:(1<<AW)-1];
+  (* ramstyle = "M10K" *) logic [DW-1:0] mem [0:N-1];
 `else
-  (* rom_style = "block" *) logic [DW-1:0] mem [0:(1<<AW)-1];
+  (* rom_style = "block" *) logic [DW-1:0] mem [0:N-1];
 `endif
   initial $readmemh(FILE, mem);
   always_ff @(posedge clk) if (re) q <= mem[addr];

@@ -19,7 +19,8 @@ module tetrium_top #(
     // a system whose BIOS never clears CD / NW (e.g. the Bochs BIOS) resets with 0000_0010
     parameter logic [31:0] RESET_CR0    = 32'h6000_0010,
     parameter logic [31:0] CPU_SIG      = `CPU_SIG,
-    parameter bit          HAS_CPUID    = `HAS_CPUID
+    parameter bit          HAS_CPUID    = `HAS_CPUID,
+    parameter bit          HAS_FPU      = `HAS_FPU
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -43,7 +44,9 @@ module tetrium_top #(
     output logic        cflush,       // INVD / WBINVD executed (one cycle): flush external caches
     output logic        cwback,       // ... WBINVD: write them back first
     output logic        halted,
-    output logic        shutdown      // triple fault (left by NMI or reset)
+    output logic        shutdown,     // triple fault (left by NMI or reset)
+    output logic        ferr,         // x87 FERR# (HAS_FPU; 0 without)
+    input  logic        ignne         // x87 IGNNE#
 );
   logic [31:0] init_gpr [8];
   logic [15:0] init_seg [6];
@@ -59,7 +62,7 @@ module tetrium_top #(
   end
 
   tetrium_core #(.CACHEABLE(CACHEABLE), .WCOMB(WCOMB), .MT_N(MT_N), .MT_BASE(MT_BASE), .MT_MASK(MT_MASK), .MT_TYPE(MT_TYPE), .BUS_DW(BUS_DW),
-                .CPU_SIG(CPU_SIG), .HAS_CPUID(HAS_CPUID)) u_core (
+                .CPU_SIG(CPU_SIG), .HAS_CPUID(HAS_CPUID), .HAS_FPU(HAS_FPU)) u_core (
       .clk, .rst,
       .init_gpr, .init_seg, .init_csbase(RESET_CSBASE), .init_cr0(RESET_CR0), .init_ip(32'h0000_FFF0), .init_flags(16'h0002),
       .wb_cyc, .wb_stb, .wb_we, .wb_adr, .wb_sel, .wb_dato, .wb_tga, .wb_lock, .wb_dati, .wb_ack, .wb_stall,
@@ -67,5 +70,7 @@ module tetrium_top #(
       .halted, .shutdown, .retire(), .idle(), .dbg_gpr(), .dbg_seg(), .dbg_ip(), .dbg_flags(), .dbg_perf(),
       .dbg_sbase(), .dbg_slim(), .dbg_sattr(), .dbg_cr0(), .dbg_cpl(), .dbg_sys(),
       .dbg_ret_inj(), .dbg_ret_dbt(), .dbg_nmi_ack(), .dbg_dr6(), .dbg_dr7(), .dbg_st_v(), .dbg_st_sz(), .dbg_st_lin(), .dbg_st_lin4(), .dbg_st_data(),
-      .dbg_pw_v(), .dbg_pw_adr(), .dbg_pw_dat());
+      .dbg_pw_v(), .dbg_pw_adr(), .dbg_pw_dat(),
+      .ferr, .ignne, .dbg_fpu_busy(), .dbg_fpu_cw(), .dbg_fpu_sw(), .dbg_fpu_tag(), .dbg_fpu_fop(), .dbg_fpu_fip(), .dbg_fpu_fdp(),
+      .dbg_fpu_fcs(), .dbg_fpu_fds(), .dbg_fpu_st());
 endmodule
