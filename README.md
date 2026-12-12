@@ -193,7 +193,7 @@ In simulation (32-bit flat protected mode, warm caches; gcc 13
 Dhrystone uses the source and settings of z486's Dhrystone comparison. `tests/perf.sh`
 reproduces both.
 
-On a MiSTer ([ao486 TetriumDX](https://github.com/ZbuntowanyKamulec/ao486_TetriumSX_MiSTer):
+On a MiSTer ([ao486 TetriumDX](https://github.com/ZbuntowanyKamulec/ao486_TetriumDX_MiSTer):
 the ao486 core with Tetrium in place of its CPU), against regular ao486. Stable build: CPU
 75 MHz; overclocked build: CPU 90 MHz. Perf gain: stable build vs ao486, the OC build in
 brackets.
